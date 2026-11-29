@@ -82,7 +82,7 @@ def reclaim_task_cgroup(pid, scope, check_devices, open_pidfd, send_pidfd):
             return "TASK_DEFERRED"
         # cgroup v1 lacks cgroup.kill; freezing prevents launcher forks while
         # opening PID handles for every member, including non-NPU launchers.
-        if legacy:
+        if legacy or not (group / "cgroup.kill").exists():
             for member in sorted(current):
                 try:
                     fd = open_pidfd(member)

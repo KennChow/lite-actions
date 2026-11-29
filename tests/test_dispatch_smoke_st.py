@@ -4,9 +4,10 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -15,9 +16,10 @@ from ci_core import ssh_runner
 from ci_core.contract import SELF_REPO, SELF_WORKFLOW
 from ci_core.executor import execute
 from ci_core.reporting import body_for, progress_body, report
+from ci_core.router import Router, task_key
 from ci_core.self_smoke import prepare, wait
 from tests.integration_tests.tools.lite_actions import entrypoint
-from tests.scenarios import write_workspace
+from tests.scenarios import Service, definition, write_workspace
 
 A3_DIVIDER = "+---------------------------+---------------+----------------------------------------------------------------------+\n"
 A3_FOOTER = "+===========================+===============+======================================================================+\n"
@@ -73,6 +75,185 @@ A3_ALL_IDLE = (
 
 
 class DispatchSmokeEndToEndST(unittest.TestCase):
+    def test_st_reclaim_then_new_container_occupancy_before_launch_requeues(self):
+        # Drive Router -> executor -> trusted dispatcher -> rank launch with
+        # real lease transitions and process-table fixtures at the SSH boundary.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_workspace(root)
+            pool_path = root / "config/pools.json"
+            pools = json.loads(pool_path.read_text())
+            pool = pools["pool_blue"]
+            pool.update(type="ascend-a3", force_reclaim=True)
+            hosts = [node["host_id"] for node in pool["nodes"]]
+            for i, node in enumerate(pool["nodes"]):
+                node["device_ids"] = list(range(16))
+                node["allocation_groups"] = [
+                    {"devices": list(range(8)), "verified": True}
+                ]
+                node["machine_fingerprint"] = str(i + 1) * 64
+            pool["verified_multinode_allocations"] = [
+                [{"host_id": host, "devices": list(range(8))} for host in hosts]
+            ]
+            pool_path.write_text(json.dumps(pools))
+            task = definition("dispatch_smoke_16p", kind="npu_smoke", nodes=2)
+            task.ngpu = 8
+            service = Service([task], root)
+            busy = {hosts[0]: 123456}
+            kills, rank_launches, dispatcher_calls = [], [], []
+            stage_injected = False
+            persistent = False
+
+            def bind(node, _docker, **kwargs):
+                return {**node, "ssh": node["ssh"] + "/" + "a" * 64}
+
+            def table(pid):
+                if pid is None:
+                    return A3_ALL_IDLE
+                return (
+                    A3_HEADER
+                    + f"| 0 0 | {pid} | python3 | 100 | NA |\n"
+                    + "".join(
+                        f"| No running processes found in NPU {card} |\n"
+                        for card in range(1, 8)
+                    )
+                    + A3_FOOTER
+                )
+
+            def transport(host, command, **kwargs):
+                host = host.split("/")[0]
+                if command.startswith("python3 -c "):
+                    import shlex
+
+                    pid = int(shlex.split(command)[3])
+                    self.assertEqual(busy.get(host), pid)
+                    kills.append((host, pid))
+                    if not persistent:
+                        busy.pop(host)
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout="GONE" if persistent else "TASK_SIGNALED",
+                        stderr="",
+                    )
+                if "npu-smi info" in command:
+                    return SimpleNamespace(
+                        returncode=0, stdout=table(busy.get(host)), stderr=""
+                    )
+                raise AssertionError((host, command[:80]))
+
+            def stage(node, base, archive, sha, test_case):
+                nonlocal stage_injected
+                if node["host_id"] == hosts[1] and not stage_injected:
+                    self.assertEqual(kills, [(hosts[0], 123456)])
+                    busy[hosts[1]] = 234567
+                    stage_injected = True
+                print(f"STAGED: {node['host_id']}", flush=True)
+                return f"{base}/node{node['position']}"
+
+            def rank_ssh(host, command, **kwargs):
+                self.assertFalse(busy, "rank launch while a foreign task owns NPU")
+                rank_launches.append(host)
+                return SimpleNamespace(returncode=0)
+
+            def dispatcher(command, stdout, **kwargs):
+                dispatcher_calls.append(command)
+                with (
+                    patch.object(sys, "argv", ["ssh_runner", *command[4:]]),
+                    patch.object(ssh_runner, "ROOT", root),
+                    redirect_stdout(stdout),
+                ):
+                    rc = ssh_runner.main()
+                stdout.flush()
+                return Mock(returncode=rc, poll=Mock(return_value=rc))
+
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "LITE_ACTIONS_ALLOWED_ACTORS": "maintainer",
+                        "LITE_ACTIONS_RESOURCE_LOCK_ROOT": str(root / "leases"),
+                        "LITE_ACTIONS_STATE_DIR": "",
+                    },
+                ),
+                service.connected(),
+                patch(
+                    "ci_core.config.deployment",
+                    return_value=("blue", {"state_dir": str(root)}),
+                ),
+                patch("ci_core.github.authorization", return_value="fixture-token"),
+                patch(
+                    "ci_core.router.verify_definition",
+                    return_value={
+                        "env_vars": {"ASCEND_SET_ENV_PATH": "/fixture/cann"},
+                    },
+                ),
+                patch("ci_core.config.execution_node", side_effect=bind),
+                patch("ci_core.transport.run", side_effect=transport),
+                patch("ci_core.executor.broadcast_job", return_value=[]),
+                patch("ci_core.executor.subprocess.Popen", side_effect=dispatcher),
+                patch.object(ssh_runner, "model_archive", return_value=service.archive),
+                patch.object(ssh_runner, "stage", side_effect=stage),
+                patch.object(ssh_runner, "ssh", side_effect=rank_ssh),
+                patch.object(ssh_runner, "verify", return_value=0),
+                patch.object(ssh_runner, "cancel") as cancel_owned,
+                patch.object(ssh_runner, "owned_processes_gone"),
+                patch.object(
+                    ssh_runner,
+                    "revoke_remote_lease",
+                    side_effect=lambda meta, **_: {
+                        n["ssh"] for n in meta["remote_nodes"]
+                    },
+                ),
+                patch.object(ssh_runner.signal, "signal"),
+                patch(
+                    "ci_core.executor.select_remote",
+                    return_value=["DISPATCH_SMOKE_PASS"],
+                ),
+                ExitStack() as stack,
+            ):
+                router = Router(root, "blue", service, "reporter")
+                stack.callback(router.close)
+                router.receive([service.runs[20]])
+                key = task_key(service.runs[20], service.plans[20]["cases"][0])
+
+                def pump():
+                    router.pump()
+                    for future, _, _ in list(router.active.values()):
+                        future.result(10)
+                    router.pump()
+                    return router.state.read()[key]
+
+                def assert_requeued(record):
+                    self.assertEqual(record["phase"], "QUEUED")
+                    self.assertEqual(record["allocation"], [])
+                    self.assertFalse(record["quarantined"])
+                    self.assertFalse(record.get("report"))
+                    self.assertFalse(rank_launches)
+                    self.assertFalse(
+                        list((root / "leases/active-leases").glob("*.json"))
+                    )
+
+                assert_requeued(pump())
+                cancel_owned.assert_not_called()
+                self.assertEqual(len(dispatcher_calls), 1)
+                # Persistent occupancy on the next lease exhausts the bounded
+                # reclaim loop. It must also requeue, not emit a false FAIL.
+                persistent = True
+                router.state.update(key, unavailable=[])
+                assert_requeued(pump())
+                self.assertEqual(len(dispatcher_calls), 1)
+                self.assertEqual(kills.count((hosts[1], 234567)), 4)
+                persistent = False
+                router.state.update(key, unavailable=[])
+                record = pump()
+                router.flush()
+                self.assertEqual(record["report"]["status"], "PASS")
+                self.assertEqual(len(dispatcher_calls), 2)
+                self.assertEqual(
+                    sorted(rank_launches), sorted(h + "/" + "a" * 64 for h in hosts)
+                )
+                self.assertFalse(list((root / "leases/active-leases").glob("*.json")))
+
     def test_st_smoke_execution_budget_starts_after_queue_and_preparation(self):
         with tempfile.TemporaryDirectory() as tmp:
             plan_path = Path(tmp) / "ci-request.json"
@@ -289,12 +470,14 @@ class DispatchSmokeEndToEndST(unittest.TestCase):
             return f"{base}/node{node['position']}"
 
         def fake_run_remote(host, script, **kwargs):
+            if "npu-smi info" in script:
+                return SimpleNamespace(returncode=0, stdout=A3_ALL_IDLE, stderr="")
             if "tests.integration_tests.tools.lite_actions.entrypoint launch" in script:
                 launch_cmds[host] = script
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-        def fake_exec_node(node, environment):
+        def fake_exec_node(node, environment, **kwargs):
             cid = node["environments"][environment]["container_id"]
             return {**node, "ssh": f"{node['ssh']}/{cid}"}
 

@@ -8,8 +8,8 @@ The host-side reclaimer recognizes a child named
 `lite-actions-tasks/<32 hex characters>` in the freezer (v1) or unified
 (v2) hierarchy. It freezes the group, verifies the entire group's current
 NPU usage is within the allocated chips, then stops the group. On v2 it
-uses `cgroup.kill`; on v1 it uses PID-bound SIGKILL for all group members
-while frozen. It always thaws the group after the operation. It does not
+uses `cgroup.kill` when available; on v1 or older v2 kernels it uses
+PID-bound SIGKILL for all group members while frozen. It always thaws the group after the operation. It does not
 stop the Docker container. A task spanning unallocated chips is deferred.
 
 ## Launch integration
@@ -40,5 +40,9 @@ cgroups and the intended per-task NPU allocation. Remove empty task
 subgroups through the operator's cgroup lifecycle management.
 
 Reclamation still requires a fresh empty NPU process table before launch.
-If the final table contains only PID entries for which the bound host
-helper returned GONE, the router releases the prelaunch lease and retries.
+If the bounded reclaim ends with any remaining occupancy, release the
+prelaunch lease and requeue via the existing resource retry. After staging,
+check all allocated nodes again before dispatching any rank. New occupancy
+at that point also requeues after verified lease revocation, rather than
+starting training against busy devices. The final probe cannot prevent an
+uncoordinated external launcher from racing the subsequent SSH launch.

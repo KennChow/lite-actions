@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from ci_core.config import execution_pools
+from ci_core.contract import PRELAUNCH_BUSY_EXIT, RANK_DISPATCH_MARKER
 from ci_core.contract import REPO as MODEL_REPO
 from ci_core.registry import SELECTOR
 from ci_core.scheduler import validate_allocation
@@ -982,6 +983,18 @@ def run(
             case["native_source"],
             check_run=True,
         )
+    # Source staging can take minutes after the worker's initial reclaim.
+    # Check again before dispatching any rank; never launch into new occupancy.
+    from ci_core.executor import remote_preflight
+
+    remote_preflight(
+        case,
+        pools,
+        ascend_env=case["verified_env"]["ASCEND_SET_ENV_PATH"],
+        evidence=sys.stdout,
+        verify_only=True,
+    )
+    print(RANK_DISPATCH_MARKER, flush=True)
     # Preserve a trusted log locator if cancellation interrupts the rank wait.
     # A normal multi-node failure replaces this with the failing node below.
     print(f"RESULT_HOST: {nodes[0]['ssh']}", flush=True)
@@ -1090,6 +1103,7 @@ def main() -> int:
     parser.add_argument("--remote-dir", required=True)
     parser.add_argument("--lease-id", default=None)
     parser.add_argument("--lease-dir", default=None)
+    parser.add_argument("--prelaunch-busy-file", type=Path)
     args = parser.parse_args()
     case = json.loads(Path(args.case_file).read_text())
     if args.lease_id:
@@ -1107,9 +1121,22 @@ def main() -> int:
     if any(case.get(field) != value for field, value in approved.items()):
         raise ValueError("allocation/port lease mismatch")
     print("CASE_START " + args.test_id, flush=True)
-    rc = run(
-        case, args.sha, args.stamp, test_case=args.test_id, remote_dir=args.remote_dir
-    )
+    from ci_core.executor import ExternalNpuOccupancy
+
+    try:
+        rc = run(
+            case,
+            args.sha,
+            args.stamp,
+            test_case=args.test_id,
+            remote_dir=args.remote_dir,
+        )
+    except ExternalNpuOccupancy as exc:
+        if args.prelaunch_busy_file is None:
+            raise
+        args.prelaunch_busy_file.write_text("prelaunch busy\n")
+        print(f"PRELAUNCH_BUSY: {exc}", flush=True)
+        return PRELAUNCH_BUSY_EXIT
     print(
         f"CASE_RESULT {args.test_id} {'PASS' if rc == 0 else 'FAIL'} {rc}", flush=True
     )

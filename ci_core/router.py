@@ -1391,6 +1391,13 @@ class Router:
             if lease is not None:
                 subrun["_ci_lease"] = lease
             execution = execute(case, subrun, root=self.root)
+            if (
+                execution.prelaunch_busy
+                and execution.release_verified
+                and not cancel.is_set()
+            ):
+                launched = False
+                raise ExternalNpuOccupancy("New occupancy before rank dispatch")
             self.transition(key, "CLEANING")
             from ci_core.reporting import case_passed
 

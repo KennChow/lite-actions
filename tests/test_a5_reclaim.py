@@ -283,31 +283,6 @@ class ReclaimTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "kill failed"):
             self._run_with_outputs([EXTERNAL, EXTERNAL, EXTERNAL], kill_rc=1)
 
-    def test_persistent_respawn_fails_closed(self):
-        commands = []
-
-        def transport(host, script, **kwargs):
-            commands.append((host, script))
-            return SimpleNamespace(returncode=0, stdout=EXTERNAL)
-
-        with (
-            patch(
-                "ci_core.config.execution_node",
-                return_value={"ssh": self.container_ssh},
-            ),
-            patch("ci_core.transport.run", side_effect=transport),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "not idle"):
-                remote_preflight(self.case, {"a5": self.pool})
-        self.assertTrue(any(cmd.startswith("kill -9 --") for _, cmd in commands))
-        self.assertTrue(
-            all(
-                host == "host-ssh:22"
-                for host, cmd in commands
-                if cmd.startswith("kill")
-            )
-        )
-
     def test_shared_host_pid_on_unallocated_chip_never_killed(self):
         shared = EXTERNAL.replace("2341884", "2341399")
         with patch(

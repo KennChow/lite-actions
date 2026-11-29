@@ -17,9 +17,11 @@ class TaskCgroupReclaimTests(unittest.TestCase):
             self.assertIsNone(task_cgroup(123456))
 
     def test_reclaim_includes_launcher_and_nested_ranks_but_not_other_tasks(self):
-        for legacy in (True, False):
+        for legacy, has_kill in ((True, False), (False, True), (False, False)):
             for exclusive in (True, False):
-                with self.subTest(legacy=legacy, exclusive=exclusive):
+                with self.subTest(
+                    legacy=legacy, has_kill=has_kill, exclusive=exclusive
+                ):
                     with tempfile.TemporaryDirectory() as tmp:
                         root = Path(tmp)
                         group = root / "task"
@@ -36,7 +38,8 @@ class TaskCgroupReclaimTests(unittest.TestCase):
                         thawed = "THAWED" if legacy else "0"
                         control.write_text(thawed)
                         (group / "cgroup.events").write_text("frozen 1\n")
-                        (group / "cgroup.kill").write_text("0")
+                        if has_kill:
+                            (group / "cgroup.kill").write_text("0")
                         scope = (group, legacy)
                         opened = Mock(side_effect=lambda pid: pid)
                         send = Mock()
@@ -57,7 +60,7 @@ class TaskCgroupReclaimTests(unittest.TestCase):
                         self.assertEqual(control.read_text(), thawed)
                         if exclusive:
                             self.assertEqual(result, "TASK_SIGNALED")
-                            if legacy:
+                            if not has_kill:
                                 self.assertEqual(
                                     {call.args[0] for call in send.call_args_list},
                                     {123456, 123457, 123458},
@@ -69,7 +72,10 @@ class TaskCgroupReclaimTests(unittest.TestCase):
                         else:
                             self.assertEqual(result, "TASK_DEFERRED")
                             send.assert_not_called()
-                            self.assertEqual((group / "cgroup.kill").read_text(), "0")
+                            if has_kill:
+                                self.assertEqual(
+                                    (group / "cgroup.kill").read_text(), "0"
+                                )
                         self.assertEqual(
                             (other / "cgroup.procs").read_text(), "123459\n"
                         )

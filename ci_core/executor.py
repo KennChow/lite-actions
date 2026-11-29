@@ -22,6 +22,8 @@ from pathlib import Path
 from ci_core.broadcast import broadcast_job
 from ci_core.config import execution_pools
 from ci_core.contract import (
+    PRELAUNCH_BUSY_EXIT,
+    RANK_DISPATCH_MARKER,
     TORCHTITAN_REPO,
     VLLM_REPO,
     trusted_gitcode_repositories,
@@ -49,6 +51,7 @@ class Execution:
     release_verified: bool = True
     locator: dict | None = None
     diagnostic: tuple[bytes, bool] | None = None
+    prelaunch_busy: bool = False
 
 
 def _local_run_time(run: dict) -> dt.datetime:
@@ -727,6 +730,7 @@ def remote_preflight(
     cleanup: bool = False,
     cancel=None,
     start_containers: bool = False,
+    verify_only: bool = False,
 ) -> None:
     """Check all selected nodes before applying their occupancy policies."""
     if not case.get("allocation"):
@@ -863,6 +867,14 @@ def remote_preflight(
             )
 
     # A blocked/invalid node must be discovered before any other node is killed.
+    if verify_only:
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            observed = list(
+                pool.map(lambda target: inspect(target, 0, "prelaunch"), targets)
+            )
+        for target, found in zip(targets, observed):
+            wait_if_busy(target, found)
+        return
     observed = []
     for target in targets:
         found = inspect(target, 0, "scan")
@@ -884,7 +896,6 @@ def remote_preflight(
             stable = {(chip, pid) for chip, pid, _ in found} & {
                 (chip, pid) for chip, pid, _ in confirmed
             }
-            gone_pids = set()
             for pid in sorted({pid for _, pid in stable}):
                 chips = sorted(chip for chip, p in stable if p == pid)
                 container_pids = sorted(
@@ -947,8 +958,6 @@ def remote_preflight(
                         evidence.write(f"RECLAIM_DEFER {detail}\n")
                         evidence.flush()
                     raise ExternalNpuOccupancy(detail)
-                if host_pids and result.stdout.strip() == "GONE":
-                    gone_pids.add(pid)
                 if evidence is not None:
                     action = (
                         "TASK_KILL"
@@ -973,19 +982,14 @@ def remote_preflight(
             if attempt == 3:
                 remaining = inspect(target, attempt, "final")
                 if remaining:
-                    # A PID-bound GONE result is not proof that the NPU is idle.
-                    # Let the router release the prelaunch lease and retry later
-                    # instead of failing a smoke on a lingering process-table row.
-                    if host_pids and all(pid in gone_pids for _, pid, _ in remaining):
-                        detail = (
-                            f"NPU reclaim deferred on {request['host_id']}: "
-                            f"{[(chip, pid) for chip, pid, _ in remaining]}"
-                        )
-                        if evidence is not None:
-                            evidence.write(f"RECLAIM_DEFER {detail}\n")
-                            evidence.flush()
-                        raise ExternalNpuOccupancy(detail)
-                    raise RuntimeError(f"NPU reclaim not idle on {request['host_id']}")
+                    detail = (
+                        f"NPU reclaim not idle on {request['host_id']}: "
+                        f"{[(chip, pid) for chip, pid, _ in remaining]}"
+                    )
+                    if evidence is not None:
+                        evidence.write(f"RECLAIM_DEFER {detail}\n")
+                        evidence.flush()
+                    raise ExternalNpuOccupancy(detail)
                 break
 
     # A node can become busy while another node is being reclaimed.
@@ -1103,6 +1107,8 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
 
     validate_allocation(case, pools, case["allocation"], include_paused=True)
     run.get("_ci_runtime_callback", lambda value: None)(case)
+    busy_file = log_dir / "prelaunch-busy"
+    busy_file.unlink(missing_ok=True)
     runtime_file = log_dir / "runtime-case.json"
     runtime_file.write_text(json.dumps(case) + "\n")
     os.chmod(runtime_file, DIAGNOSTIC_FILE_MODE)
@@ -1121,6 +1127,8 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
         log_dir.name,
         "--remote-dir",
         remote_task_name(run),
+        "--prelaunch-busy-file",
+        str(busy_file),
     ]
     if case.get("lease_id"):
         command.extend(["--lease-id", str(case["lease_id"])])
@@ -1132,7 +1140,8 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
     announced = False
     reclaim_started = False
     child_started = False
-    staged = False
+    ranks_dispatching = False
+    prelaunch_busy = False
     stream = logfile.open("w", encoding="utf-8")
     os.chmod(logfile, DIAGNOSTIC_FILE_MODE)
     with stream:
@@ -1199,12 +1208,13 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
             try:
                 deadline = time.monotonic() + 600
                 while True:
-                    if not staged:
+                    if not ranks_dispatching:
                         stream.flush()
-                        staged = logfile.read_text(errors="replace").count(
-                            "STAGED: "
-                        ) >= len(case["allocation"])
-                        if staged:
+                        ranks_dispatching = (
+                            RANK_DISPATCH_MARKER
+                            in logfile.read_text(errors="replace").splitlines()
+                        )
+                        if ranks_dispatching:
                             if lease_obj is not None:
                                 lease_obj.mark_active()
                             callback("RUNNING")
@@ -1222,7 +1232,7 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                         raise subprocess.TimeoutExpired(
                             command,
                             max(case["execution_timeout_seconds"] + 90, 180)
-                            if staged
+                            if ranks_dispatching
                             else 600,
                         )
                     try:
@@ -1265,6 +1275,7 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
             logging.exception("case execution failed run=%s", run["id"])
             rc = 125
         finally:
+            prelaunch_busy = rc == PRELAUNCH_BUSY_EXIT and busy_file.is_file()
             callback("CLEANING")
             defer_revoke = bool(run.get("_ci_defer_lease_revoke"))
             launched_lease = (
@@ -1292,7 +1303,7 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                     try:
                         revoke_errors: dict[str, str] = {}
                         revoke_ok = True
-                        if child_started:
+                        if child_started and not prelaunch_busy:
                             for node in allocations(case, pools):
                                 destination = (
                                     f"{DEST_ROOT}/{remote_task_name(run)}"
@@ -1334,7 +1345,11 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
                             if lease_obj is not None:
                                 lease_obj.set_remote_revoked_hosts(all_revoked_hosts)
                             revoke_ok = expected_hosts.issubset(all_revoked_hosts)
-                        if child_started and (staged or not launched_lease):
+                        if (
+                            child_started
+                            and not prelaunch_busy
+                            and (ranks_dispatching or not launched_lease)
+                        ):
                             for node in allocations(case, pools):
                                 destination = f"{DEST_ROOT}/{remote_task_name(run)}/node{node['position']}"
                                 owned_processes_gone(node, destination, log_dir.name)
@@ -1436,4 +1451,12 @@ def execute(case: dict, run: dict, *, root: Path = BASE) -> Execution:
         rc = 130
     if locator is None and "_ci_worker_address" in run:
         locator = {"host": run["_ci_worker_address"], "path": str(logfile)}
-    return Execution(rc, excerpt[:20], logfile, release_verified, locator, diagnostic)
+    return Execution(
+        rc,
+        excerpt[:20],
+        logfile,
+        release_verified,
+        locator,
+        diagnostic,
+        prelaunch_busy=prelaunch_busy,
+    )

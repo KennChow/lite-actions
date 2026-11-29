@@ -1106,6 +1106,13 @@ class TestBrokerServer:
                         execution = execute(leased_case, subrun, root=self.main_root)
                         launched = True
                         valid = case_passed(execution.log, item["test_id"])
+                    if (
+                        execution.prelaunch_busy
+                        and execution.release_verified
+                        and not cancel.is_set()
+                    ):
+                        launched = False
+                        raise ExternalNpuOccupancy("New occupancy before rank dispatch")
                     status = (
                         "CANCELLED"
                         if cancel.is_set() or execution.exit_code == 130
