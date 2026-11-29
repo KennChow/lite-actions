@@ -246,6 +246,33 @@ class NodeOccupancyTests(unittest.TestCase):
                 self.assertEqual(len(self.signals()), 4)
                 self.assertEqual("RECLAIM_DEFER" in evidence.getvalue(), gone)
 
+    def test_task_cgroup_reclaim_enters_normal_preflight_or_requeues(self):
+        for deferred in (False, True):
+            with self.subTest(deferred=deferred):
+                self.calls.clear()
+                evidence = io.StringIO()
+                reply = SimpleNamespace(
+                    returncode=0,
+                    stdout="TASK_DEFERRED" if deferred else "TASK_SIGNALED",
+                )
+                if deferred:
+                    with self.assertRaises(ExternalNpuOccupancy):
+                        self.preflight(
+                            [EMPTY, EMPTY],
+                            [BUSY, BUSY],
+                            signal_result=reply,
+                            evidence=evidence,
+                        )
+                    self.assertIn("RECLAIM_DEFER", evidence.getvalue())
+                else:
+                    self.preflight(
+                        [EMPTY, EMPTY, EMPTY],
+                        [BUSY, BUSY, EMPTY, EMPTY],
+                        signal_result=reply,
+                        evidence=evidence,
+                    )
+                    self.assertIn("RECLAIM_TASK_KILL", evidence.getvalue())
+
     def test_wait_node_becoming_busy_blocks_preemption(self):
         with self.assertRaises(ExternalNpuOccupancy):
             self.preflight([EMPTY, SHARED], [BUSY])

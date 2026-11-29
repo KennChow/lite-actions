@@ -29,6 +29,7 @@ from ci_core.contract import (
 )
 from ci_core.logs import metadata, select_remote
 from ci_core.permissions import DIAGNOSTIC_DIR_MODE, DIAGNOSTIC_FILE_MODE
+from ci_core.task_cgroup import reclaim_task_cgroup, task_cgroup
 
 BASE = Path(__file__).resolve().parents[1]
 CHIP_PROCESS = re.compile(r"^\|\s*(\d+)\s*([01])\s*\|\s*(\d+)\s*\|")
@@ -622,6 +623,39 @@ def _bound_host_signal(pid, devices, fingerprint, indexing, coverage_devices):
             # numeric PID is reused after the NPU probe.
             if poller.poll(0):
                 return False
+            scope = task_cgroup(pid)
+            if scope is not None:
+
+                def check_task_devices(members):
+                    if poller.poll(0):
+                        return False
+                    snapshot = subprocess.run(
+                        ["npu-smi", "info"], capture_output=True, text=True, timeout=40
+                    )
+                    if snapshot.returncode:
+                        raise RuntimeError("task NPU confirmation failed")
+                    rows = _process_rows(
+                        snapshot.stdout,
+                        coverage_devices,
+                        indexing=indexing,
+                        host_pids=True,
+                        coverage_devices=coverage_devices,
+                        require_end=True,
+                    )
+                    selected = set(devices)
+                    return (
+                        not poller.poll(0)
+                        and any(chip in selected and p == pid for chip, p, _ in rows)
+                        and not any(
+                            chip not in selected
+                            and (p in members or task_cgroup(p) == scope)
+                            for chip, p, _ in rows
+                        )
+                    )
+
+                return reclaim_task_cgroup(
+                    pid, scope, check_task_devices, open_pidfd, send_pidfd
+                )
             send_pidfd(pidfd)
         except (FileNotFoundError, ProcessLookupError):
             return False
@@ -635,7 +669,7 @@ def _bound_host_command(pid, devices, fingerprint, indexing, coverage_devices):
 
     program = (
         "from __future__ import annotations\n"
-        "import json,re,sys\n"
+        "import json,re,sys,os,time\nfrom pathlib import Path\n"
         "class ExternalNpuOccupancy(RuntimeError): pass\n"
         + "CHIP_PROCESS = re.compile("
         + repr(CHIP_PROCESS.pattern)
@@ -646,8 +680,13 @@ def _bound_host_command(pid, devices, fingerprint, indexing, coverage_devices):
         + "\n"
         + getsource(_process_rows)
         + "\n"
+        + getsource(task_cgroup)
+        + "\n"
+        + getsource(reclaim_task_cgroup)
+        + "\n"
         + getsource(_bound_host_signal)
-        + "\nprint('SIGNALED' if _bound_host_signal(int(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], sys.argv[4], json.loads(sys.argv[5])) else 'GONE')\n"
+        + "\nresult = _bound_host_signal(int(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], sys.argv[4], json.loads(sys.argv[5]))\n"
+        + "print(result if isinstance(result, str) else ('SIGNALED' if result else 'GONE'))\n"
     )
     return (
         "python3 -c "
@@ -879,7 +918,8 @@ def remote_preflight(
                     )
                 if host_pids and (
                     result.returncode
-                    or result.stdout.strip() not in ("SIGNALED", "GONE")
+                    or result.stdout.strip()
+                    not in ("SIGNALED", "GONE", "TASK_SIGNALED", "TASK_DEFERRED")
                 ):
                     detail = (
                         (getattr(result, "stderr", "") or result.stdout or "")
@@ -901,11 +941,19 @@ def remote_preflight(
                     raise RuntimeError(
                         "PID-bound host reclaim could not be verified" + suffix
                     )
+                if host_pids and result.stdout.strip() == "TASK_DEFERRED":
+                    detail = f"task cgroup reclaim deferred on {request['host_id']} pid={pid}"
+                    if evidence is not None:
+                        evidence.write(f"RECLAIM_DEFER {detail}\n")
+                        evidence.flush()
+                    raise ExternalNpuOccupancy(detail)
                 if host_pids and result.stdout.strip() == "GONE":
                     gone_pids.add(pid)
                 if evidence is not None:
                     action = (
-                        "KILL"
+                        "TASK_KILL"
+                        if host_pids and result.stdout.strip() == "TASK_SIGNALED"
+                        else "KILL"
                         if not host_pids or result.stdout.strip() == "SIGNALED"
                         else "SKIP"
                     )
