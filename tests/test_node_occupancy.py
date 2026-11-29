@@ -221,6 +221,31 @@ class NodeOccupancyTests(unittest.TestCase):
         self.assertEqual(host, "worker-preempt:22")
         self.assertEqual(command[3:], ["123456", "[0]", FINGERPRINT, "card", "[0, 1]"])
 
+    def test_reclaim_defers_stale_rows_but_never_treats_them_as_idle(self):
+        for gone in (True, False):
+            with self.subTest(gone=gone):
+                self.calls.clear()
+                evidence = io.StringIO()
+                reply = SimpleNamespace(returncode=0, stdout="SIGNALED")
+
+                def on_probe(_host, command):
+                    if command.startswith("python3 -c ") and gone:
+                        if len(self.signals()) > 1:
+                            reply.stdout = "GONE"
+
+                error = ExternalNpuOccupancy if gone else RuntimeError
+                message = "reclaim deferred" if gone else "reclaim not idle"
+                with self.assertRaisesRegex(error, message):
+                    self.preflight(
+                        [EMPTY] * 5,
+                        [BUSY] * 9,
+                        on_probe=on_probe,
+                        signal_result=reply,
+                        evidence=evidence,
+                    )
+                self.assertEqual(len(self.signals()), 4)
+                self.assertEqual("RECLAIM_DEFER" in evidence.getvalue(), gone)
+
     def test_wait_node_becoming_busy_blocks_preemption(self):
         with self.assertRaises(ExternalNpuOccupancy):
             self.preflight([EMPTY, SHARED], [BUSY])

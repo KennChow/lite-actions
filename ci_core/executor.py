@@ -845,6 +845,7 @@ def remote_preflight(
             stable = {(chip, pid) for chip, pid, _ in found} & {
                 (chip, pid) for chip, pid, _ in confirmed
             }
+            gone_pids = set()
             for pid in sorted({pid for _, pid in stable}):
                 chips = sorted(chip for chip, p in stable if p == pid)
                 container_pids = sorted(
@@ -900,6 +901,8 @@ def remote_preflight(
                     raise RuntimeError(
                         "PID-bound host reclaim could not be verified" + suffix
                     )
+                if host_pids and result.stdout.strip() == "GONE":
+                    gone_pids.add(pid)
                 if evidence is not None:
                     action = (
                         "KILL"
@@ -920,7 +923,20 @@ def remote_preflight(
                             f"host_pid={pid}"
                         )
             if attempt == 3:
-                if inspect(target, attempt, "final"):
+                remaining = inspect(target, attempt, "final")
+                if remaining:
+                    # A PID-bound GONE result is not proof that the NPU is idle.
+                    # Let the router release the prelaunch lease and retry later
+                    # instead of failing a smoke on a lingering process-table row.
+                    if host_pids and all(pid in gone_pids for _, pid, _ in remaining):
+                        detail = (
+                            f"NPU reclaim deferred on {request['host_id']}: "
+                            f"{[(chip, pid) for chip, pid, _ in remaining]}"
+                        )
+                        if evidence is not None:
+                            evidence.write(f"RECLAIM_DEFER {detail}\n")
+                            evidence.flush()
+                        raise ExternalNpuOccupancy(detail)
                     raise RuntimeError(f"NPU reclaim not idle on {request['host_id']}")
                 break
 
