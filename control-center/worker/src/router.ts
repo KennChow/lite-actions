@@ -11,6 +11,7 @@ export interface Env {
   KEY_PEPPER?: string;
   WORKER_BLUE_KEY_HASH?: string;
   WORKER_YELLOW_KEY_HASH?: string;
+  HOST_REPORTER_KEY_HASH?: string;
   DEV_INSECURE_COOKIE?: string;
   GITHUB_APP_ID?: string;
   GITHUB_APP_PRIVATE_KEY?: string;
@@ -40,6 +41,7 @@ export interface Context {
   clientIp?: string;
   principal?: Principal;
   workerId?: WorkerId;
+  hostAuthorized?: boolean;
   gateAuthorized?: boolean;
 }
 export type Handler = (context: Context) => Response | Promise<Response>;
@@ -56,7 +58,7 @@ export class HttpError extends Error {
 }
 
 export async function body(context: Context): Promise<Record<string, unknown>> {
-  const limit = context.workerId ? 1999 : 128 * 1024;
+  const limit = context.workerId ? 1999 : context.hostAuthorized ? 16 * 1024 : 128 * 1024;
   const reader = context.request.body?.getReader();
   const decoder = new TextDecoder("utf-8", {fatal: true, ignoreBOM: false});
   let size = 0;

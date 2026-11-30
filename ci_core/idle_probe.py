@@ -51,7 +51,11 @@ def observe(worker, pools, records, *, execute=run, extra_leased=None):
     results = {}
     skipped = False
     for pool_name, pool in pools.items():
-        if pool.get("owner") != worker or not pool.get("enabled"):
+        if (
+            pool.get("owner") != worker
+            or not pool.get("enabled")
+            or pool.get("observe_only")
+        ):
             continue
         for node in pool["nodes"]:
             host = node["host_id"]
@@ -125,7 +129,7 @@ def observe_health(
     health = {}
     complete = True
     for pool_name, pool in pools.items():
-        if pool.get("owner") != worker:
+        if pool.get("owner") != worker or pool.get("observe_only"):
             continue
         for node in pool["nodes"]:
             host = node["host_id"]

@@ -4,7 +4,7 @@ import {type Context, HttpError} from "../router";
 import type {SqlStatement} from "../storage/sqlStore";
 import type {CaseKind, DeviceGroup, ModelRepo, ModelTab, OccupancyBlock, Phase, Projection, Provider, TaskDetail, TaskSummary, Timeline, WorkflowList, WorkflowResult, WorkflowRow, WorkerId} from "../types/api";
 import {pepper} from "./auth";
-import {aggregateHealth, type GroupRow, offline, overlaps, type Pools, projectDevice, type RawAllocation, type WorkerRow, workerStatus} from "./deviceState";
+import {aggregateHealth, type GroupRow, isPoolVisible, offline, overlaps, parseOccupants, type Pools, projectDevice, type RawAllocation, type WorkerRow, workerStatus} from "./deviceState";
 import {refreshWorkflowRuns, type WorkflowIdentity as IngestWorkflowIdentity} from "./ingest";
 import {durationKey, estimate, estimates, projectSchedule, type ProjectionRow, type QueueTask} from "./schedule";
 import {base64url} from "../utils/crypto";
@@ -459,7 +459,7 @@ export async function timeline(context: Context): Promise<Timeline> {
       AND started_at IS NOT NULL AND json_array_length(actual_allocation_json)>0
       ORDER BY finished_at DESC, task_uid DESC
       LIMIT 5000`).bind(since, context.now));
-    statements.push(db.prepare(`SELECT worker_id,pool_name,host_id,devices_json,started_at,last_busy_at,ended_at,close_reason
+    statements.push(db.prepare(`SELECT worker_id,pool_name,host_id,devices_json,started_at,last_busy_at,ended_at,close_reason,occupants_json
       FROM (
       SELECT * FROM device_occupancy_intervals WHERE COALESCE(ended_at,last_busy_at)>=?
       UNION ALL
@@ -471,16 +471,18 @@ export async function timeline(context: Context): Promise<Timeline> {
     [WorkerRow[], Revision[], TaskRow[], GroupRow[], QueueRow[], Array<{worker_id: WorkerId; scope: string; pool_name: string; host_id: string | null; devices_json: string | null}>];
   const historyTasks = historyHours > 0 ? (results[6]?.results ?? []) as unknown as TaskRow[] : [];
   const occupancyRows = (results[7]?.results ?? []) as unknown as Array<OccupancyBlock & {
-    worker_id: WorkerId; pool_name: string; host_id: string; devices_json: string;
+    worker_id: WorkerId; pool_name: string; host_id: string; devices_json: string; occupants_json?: string | null;
   }>;
   const occupancy = new Map<string, OccupancyBlock[]>();
-  for (const {worker_id, pool_name, host_id, devices_json, ...block} of occupancyRows) {
+  for (const {worker_id, pool_name, host_id, devices_json, occupants_json, ...block} of occupancyRows) {
     const key = JSON.stringify([worker_id, pool_name, host_id, devices_json]);
     const blocks = occupancy.get(key) ?? [];
-    blocks.push(block);
+    const occupants = parseOccupants(occupants_json);
+    blocks.push({...block, ...(occupants.length ? {occupants} : {})});
     occupancy.set(key, blocks);
   }
   const latest = versions.at(-1)?.revision ?? 0;
+  const latestPools = JSON.parse(versions.at(-1)?.config_json ?? "{}") as Pools;
   const details = await summaries(context, tasks);
   const historyDetails = historyTasks.length ? await summaries(context, historyTasks) : [];
   const byUid = new Map(tasks.map((task, i) => [task.task_uid, {task, detail: details[i], allocation: allocation(task)}]));
@@ -502,9 +504,12 @@ export async function timeline(context: Context): Promise<Timeline> {
   const workers = await Promise.all(ZONES.map(async zone => {
     const worker = health.find(row => row.worker_id === zone);
     const revision = versions.find(row => row.revision === worker?.applied_rev) ?? versions[0];
-    const pools = JSON.parse(revision?.config_json ?? "{}") as Pools;
+    const workerPools = JSON.parse(revision?.config_json ?? "{}") as Pools;
     const status = workerStatus(context.now, zone, latest, worker);
-    const entries = Object.entries(pools).filter(([, pool]) => pool.owner === zone);
+    const entries = [
+      ...Object.entries(workerPools).filter(([, pool]) => pool.owner === zone && !pool.observe_only),
+      ...Object.entries(latestPools).filter(([, pool]) => pool.owner === zone && Boolean(pool.observe_only)),
+    ].filter(([, pool]) => isPoolVisible(pool, context.principal));
     const poolTree: Timeline["workers"][number]["pools"] = [];
     for (const [pool_name, pool] of entries) {
       const rows: DeviceGroup[] = [];
@@ -579,8 +584,10 @@ export async function timeline(context: Context): Promise<Timeline> {
         pool_name,
         type: pool.type,
         enabled: pool.enabled,
-        paused: pool.enabled === false || Boolean(pool.paused),
+        paused: !pool.observe_only && pool.enabled === false || Boolean(pool.paused),
         draining: isPoolDraining(zone, pool_name),
+        observe_only: Boolean(pool.observe_only),
+        visibility: pool.visibility ?? "public",
         health: aggregateHealth(nodes.map(node => node.health)),
         nodes,
       });

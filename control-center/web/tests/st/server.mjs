@@ -25,8 +25,24 @@ const yellowHost = "192.0.2.2:22";
 const pool = "blue_pool";
 const repo = "depeng1994/lite-actions";
 const node = (host_id, devices) => ({ host_id, allocation_groups: devices.map((ids) => ({ devices: ids, verified: true })) });
+const observePool = "private_observe_blue";
+const observeHostIdle = "192.0.2.10:10290";
+const observeHostBusy = "192.0.2.11:10291";
+const qrunPolicy = { day_timeout_min: 30, night_timeout_min: 120, night_start_hour: 22, night_end_hour: 8 };
 const pools = {
   [pool]: { owner: "blue", enabled: true, type: "ascend-a3", nodes: [node(host, groups), node(blueHost2, [[0, 1], [10, 11]]), node("192.0.2.3:22", [])] },
+  [observePool]: {
+    owner: "blue",
+    enabled: false,
+    observe_only: true,
+    visibility: "authenticated",
+    type: "ascend-a5",
+    qrun_policy: qrunPolicy,
+    nodes: [
+      node(observeHostIdle, [[0, 1, 2, 3, 4, 5, 6, 7]]),
+      node(observeHostBusy, [[0, 1, 2, 3, 4, 5, 6, 7]]),
+    ],
+  },
   yellow_pool: { owner: "yellow", enabled: true, type: "ascend-a5", nodes: [node(yellowHost, [[0, 1]])] },
 };
 raw.prepare("INSERT INTO pools_configs VALUES(1,'fixture',?,'{}','test',?,NULL)").run(JSON.stringify(pools), ago(300));
@@ -37,7 +53,7 @@ const key = "browser-fixture-worker-key";
 const pepper = "browser-fixture-pepper";
 const hash = (worker) => createHmac("sha256", pepper).update(`${key}-${worker}`).digest("hex");
 const env = { KEY_PEPPER: pepper, SUPER_SECRET: "browser-fixture-super-secret",
-  WORKER_BLUE_KEY_HASH: hash("blue"), WORKER_YELLOW_KEY_HASH: hash("yellow") };
+  WORKER_BLUE_KEY_HASH: hash("blue"), WORKER_YELLOW_KEY_HASH: hash("yellow"), HOST_REPORTER_KEY_HASH: hash("host") };
 const instance = "abcdef01";
 async function postAs(authZone, route, payload) {
   const request = new Request(`http://127.0.0.1/api/v1/worker/${route}`, {
@@ -191,6 +207,46 @@ await postAs("blue", "events", {
     },
     { t: "TF", tid: gcTid(gcSmokeCid), ts: gcStart + 180, st: "INFRA_ERROR", ec: 1, cv: 1, a: [{ h: host, d: groups[4] }], s: 4 },
   ],
+});
+
+async function postHostHeartbeat(payload) {
+  const request = new Request("http://127.0.0.1/api/v1/host/heartbeat", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key}-host` },
+    body: JSON.stringify(payload),
+  });
+  const response = await handleRequest(request, { ...env, DB }, { now });
+  const body = await response.json();
+  if (!response.ok || body.ok !== true) {
+    throw new Error(`Could not seed host heartbeat: ${JSON.stringify(body)}`);
+  }
+}
+
+const idleCards = Array.from({ length: 8 }, (_, device_id) => ({ device_id, state: "idle", occupants: [] }));
+const mixedCards = Array.from({ length: 8 }, (_, device_id) => {
+  if (device_id < 4) {
+    return { device_id, state: "busy", occupants: [{ username: "alice", container_name: "root-workspace", process_name: "python3", memory_mb: 16384 }] };
+  }
+  if (device_id < 6) {
+    return { device_id, state: "busy", occupants: [{ username: "bob", container_name: "vllm-dev", process_name: "VLLMWorker", memory_mb: 32768 }] };
+  }
+  return { device_id, state: "idle", occupants: [] };
+});
+
+await postHostHeartbeat({
+  pool: observePool,
+  host_id: observeHostIdle,
+  samples: [{ ts: now, cards: idleCards }],
+  qrun_runtime: { effective_timeout_sec: 1800, applied_policy: qrunPolicy },
+});
+await postHostHeartbeat({
+  pool: observePool,
+  host_id: observeHostBusy,
+  samples: [
+    { ts: ago(2), cards: mixedCards },
+    { ts: now, cards: mixedCards },
+  ],
+  qrun_runtime: { effective_timeout_sec: 1800, applied_policy: qrunPolicy },
 });
 DB.close();
 

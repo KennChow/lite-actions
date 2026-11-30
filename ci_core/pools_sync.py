@@ -77,7 +77,7 @@ def verify(worker, workers, old, envelope, command):
             group.pop("probe_reason", None)
 
     for pool in new.values():
-        if pool["owner"] != worker:
+        if pool["owner"] != worker or pool.get("observe_only"):
             continue
         for node in pool["nodes"]:
             fingerprint = node.get("machine_fingerprint")

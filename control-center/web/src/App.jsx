@@ -5,7 +5,7 @@ import { ClusterView, PoolsView, UsersView } from "./Views.jsx";
 import { ModelsView } from "./ModelsView.jsx";
 import {
   AddNodeDialog, buildClusterOperation, CancelDialog, CancellationReceipt, CaseDialog, ConfigDialog, DeleteUserDialog, ExpediteDialog,
-  HistoryDialog, LoginForm, NewUserDialog, PriorityReceipt, ResourceDetail, ResetUserKeyDialog, UserKeyDialog,
+  HistoryDialog, LoginForm, NewUserDialog, PriorityReceipt, QrunPolicyDialog, ResourceDetail, ResetUserKeyDialog, UserKeyDialog,
 } from "./Dialogs.jsx";
 import { dateTimeSecondFormatter, initialCases, initialNodes, initialQueueOrder, poolId, repositories, runs, timelineRuns, workflowKey } from "./formal-data.js";
 import { currentWorkflowQueue, initialWorkflowHistorySize, queuedChildren, workflowHistoryPageSize } from "./workflows.js";
@@ -458,11 +458,13 @@ export function App() {
     } catch { later(() => pollCancellation(run, cancelId), 5000); }
   };
 
-  const publishConfig = async (target, action, addedNode, precomputedHash = null) => {
+  const publishConfig = async (target, action, addedNode, precomputedHash = null, extraOp = null) => {
     if (!canManage || dataMode !== "live" || config.pending) return;
-    const operation = addedNode
-      ? {op: "ADD_NODE", pool: addedNode.pool, value: addedNode.value}
-      : buildClusterOperation(target, action);
+    const operation = extraOp
+      ? extraOp
+      : addedNode
+        ? {op: "ADD_NODE", pool: addedNode.pool, value: addedNode.value}
+        : buildClusterOperation(target, action);
     setConfig((previous) => ({...previous, pending: target.worker}));
     close();
     try {
@@ -480,7 +482,7 @@ export function App() {
       setConfig((previous) => ({...previous, desired: sync.revision, pending: null,
         workerStatus: {...previous.workerStatus, [target.worker]: {...previous.workerStatus?.[target.worker], desired: sync.revision}},
       }));
-      notify(`配置 r${sync.revision} 已提交，等待 Worker 应用`);
+      notify(extraOp?.op === "SET_QRUN_POLICY" ? `超时策略 r${sync.revision} 已发布` : `配置 r${sync.revision} 已提交，等待 Worker 应用`);
       const snapshot = await loadControlCenter(access);
       applySnapshot(snapshot);
       refreshAudits();
@@ -586,6 +588,15 @@ export function App() {
       confirm={(previewHash) => publishConfig(modal.target, modal.action, null, previewHash)} />}
     {modal?.type === "add-node" && canManage && <AddNodeDialog worker={modal.worker} nodes={clusterNodes} close={close}
       save={(node) => publishConfig({ id: poolId(node.worker, node.pool), worker: node.worker, label: node.id }, "新增", node)} />}
+    {modal?.type === "qrun-policy" && canManage && <QrunPolicyDialog target={modal.target}
+      currentPolicy={modal.policy} close={close}
+      save={(target, policy) => publishConfig(target, "配置超时", null, null, {
+        op: "SET_QRUN_POLICY",
+        scope: target.node ? "node" : "pool",
+        pool: target.pool,
+        ...(target.node ? { host_id: target.node } : {}),
+        qrun_policy: policy,
+      })} />}
     {modal?.type === "new-user" && isSuper && <NewUserDialog accounts={accounts} create={createUser} close={close} />}
     {modal?.type === "user-key" && isSuper && user && user.key && <UserKeyDialog account={user} close={close} />}
     {modal?.type === "reset-user" && isSuper && user && <ResetUserKeyDialog account={user} close={close} confirm={() => resetUserKey(user.name)} />}

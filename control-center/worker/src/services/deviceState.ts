@@ -1,4 +1,4 @@
-import type {DeviceGroup, DeviceHealth, WorkerId, WorkerStatus} from "../types/api";
+import type {DeviceCardOccupant, DeviceCardState, DeviceGroup, DeviceHealth, OccupancyOccupant, QrunPolicy, WorkerId, WorkerStatus} from "../types/api";
 
 export interface WorkerRow {
   worker_id: WorkerId;
@@ -23,6 +23,8 @@ export interface GroupRow {
   consecutive_failures?: number;
   last_online_at?: number | null;
   last_probe_round?: number;
+  occupants_json?: string | null;
+  cards_json?: string | null;
   updated_at: number;
 }
 export interface RawAllocation {
@@ -40,6 +42,7 @@ export interface PoolNode {
   device_ids?: number[];
   paused?: true;
   machine_fingerprint?: string;
+  qrun_policy?: QrunPolicy;
   [key: string]: unknown;
 }
 export interface Pool {
@@ -47,12 +50,78 @@ export interface Pool {
   type: string;
   enabled: boolean;
   paused?: true;
+  observe_only?: boolean;
+  visibility?: "public" | "authenticated";
+  qrun_policy?: QrunPolicy;
   nodes: PoolNode[];
   default_docker?: string;
   verified_multinode_allocations?: RawAllocation[][];
   [key: string]: unknown;
 }
 export type Pools = Record<string, Pool>;
+
+export function isPoolVisible(pool: Pool, principal?: unknown): boolean {
+  return Boolean(principal) || pool.visibility !== "authenticated";
+}
+
+export function parseOccupants(raw?: string | null): OccupancyOccupant[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const items: OccupancyOccupant[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const entry = item as Record<string, unknown>;
+      const username = typeof entry.username === "string" && entry.username ? entry.username : null;
+      const container_name = typeof entry.container_name === "string" && entry.container_name ? entry.container_name : null;
+      const cards = Array.isArray(entry.cards)
+        ? [...new Set(entry.cards.filter((id): id is number => typeof id === "number" && Number.isSafeInteger(id) && id >= 0 && id <= 255))].sort((a, b) => a - b)
+        : undefined;
+      if (username || container_name) items.push({username, container_name, ...(cards?.length ? {cards} : {})});
+    }
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+export function parseCards(raw?: string | null): DeviceCardState[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const items: DeviceCardState[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const entry = item as Record<string, unknown>;
+      if (typeof entry.device_id !== "number" || !Number.isSafeInteger(entry.device_id)) continue;
+      const state = entry.state === "busy" ? "busy" : "idle";
+      const occupants: DeviceCardOccupant[] = [];
+      if (Array.isArray(entry.occupants)) {
+        for (const rawOcc of entry.occupants) {
+          if (!rawOcc || typeof rawOcc !== "object") continue;
+          const occ = rawOcc as Record<string, unknown>;
+          const username = typeof occ.username === "string" && occ.username ? occ.username : null;
+          const container_name = typeof occ.container_name === "string" && occ.container_name ? occ.container_name : null;
+          const process_name = typeof occ.process_name === "string" && occ.process_name ? occ.process_name : null;
+          const memory_mb = typeof occ.memory_mb === "number" && Number.isSafeInteger(occ.memory_mb) ? occ.memory_mb : null;
+          if (username || container_name || process_name) {
+            occupants.push({
+              username, container_name,
+              ...(process_name ? {process_name} : {}),
+              ...(memory_mb != null ? {memory_mb} : {}),
+            });
+          }
+        }
+      }
+      items.push({device_id: entry.device_id, state, occupants});
+    }
+    return items.sort((a, b) => a.device_id - b.device_id);
+  } catch {
+    return [];
+  }
+}
 
 export function offline(now: number, worker?: WorkerRow): boolean {
   return !worker || now - worker.last_heartbeat_at > 90;
@@ -113,13 +182,40 @@ export function projectDevice(now: number, input: {
   draining?: boolean;
 }): DeviceGroup {
   const {worker, observation, pool, node, group, leased, draining} = input;
+  const occupants = parseOccupants(observation?.occupants_json);
+  const cards = parseCards(observation?.cards_json);
+  const scopes: DeviceGroup["paused_scopes"] = [];
+  if (!pool.observe_only && pool.enabled === false) scopes.push("pool");
+  else if (pool.paused) scopes.push("pool");
+  if (node.paused) scopes.push("node");
+  if (group.paused) scopes.push("device_group");
+
+  if (pool.observe_only) {
+    const lastOnline = observation?.last_online_at ?? null;
+    const stale = lastOnline != null && now - lastOnline > 90;
+    const freshProbe = (observation?.probe_at ?? 0) > 0 && now - (observation?.probe_at ?? 0) <= 180;
+    const state = observation?.occupancy_state === "idle" && freshProbe ? "CONFIRMED_IDLE" : "UNKNOWN_BUSY";
+    const healthStatus: DeviceHealth["status"] = lastOnline == null ? "PENDING_PROBE" : stale ? "OFFLINE" : "ONLINE";
+    return {
+      devices: group.devices.slice().sort((a, b) => a - b),
+      state,
+      offline: stale,
+      quarantined: observation?.quarantined === 1,
+      paused: scopes.length > 0,
+      draining: Boolean(draining),
+      paused_scopes: scopes,
+      health: {status: healthStatus, missed_count: stale ? 1 : 0, last_online_at: lastOnline},
+      updated_at: Math.max(observation?.probe_at ?? 0, observation?.updated_at ?? 0) || null,
+      solid_blocks: [],
+      dashed_blocks: [],
+      ...(occupants.length ? {occupants} : {}),
+      ...(cards.length ? {cards} : {}),
+    };
+  }
+
   const fresh = Math.max(observation?.probe_at ?? 0, observation?.occupancy_state === "idle" ? (worker?.last_idle_probe_at ?? 0) : 0);
   const state = leased ? "LEASED" :
     (observation?.occupancy_state === "idle" && fresh > 0 && now - fresh <= 1800 ? "CONFIRMED_IDLE" : "UNKNOWN_BUSY");
-  const scopes: DeviceGroup["paused_scopes"] = [];
-  if (pool.enabled === false || pool.paused) scopes.push("pool");
-  if (node.paused) scopes.push("node");
-  if (group.paused) scopes.push("device_group");
   const visibility = observation?.visibility_state ?? "pending";
   return {
     devices: group.devices.slice().sort((a, b) => a - b), state, offline: offline(now, worker),
@@ -132,5 +228,7 @@ export function projectDevice(now: number, input: {
     },
     updated_at: Math.max(fresh, observation?.updated_at ?? 0, worker?.last_heartbeat_at ?? 0) || null,
     solid_blocks: [], dashed_blocks: [],
+    ...(occupants.length ? {occupants} : {}),
+    ...(cards.length ? {cards} : {}),
   };
 }

@@ -6,6 +6,7 @@ import {boardRoutes} from "./routes/board";
 import {cancellationRoutes} from "./routes/cancellations";
 import {clusterRoutes} from "./routes/cluster";
 import {commandRoutes} from "./routes/commands";
+import {hostRoutes} from "./routes/host";
 import {prGateRoutes} from "./routes/prGate";
 import {userRoutes} from "./routes/users";
 import {workerRoutes} from "./routes/worker";
@@ -24,6 +25,7 @@ clusterRoutes(router);
 authRoutes(router);
 userRoutes(router);
 workerRoutes(router);
+hostRoutes(router);
 prGateRoutes(router);
 
 const publicCache = new PublicCache();

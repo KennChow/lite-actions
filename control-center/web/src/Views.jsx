@@ -38,6 +38,25 @@ const externalOccupancyLabel = "探测到外部占用";
 
 const isOpenOccupancy = (block) => block.ended_at == null && block.close_reason == null;
 
+function formatOccupantEntry(occ, withCards = false) {
+  const base = [occ?.username, occ?.container_name].filter(Boolean).join(" · ");
+  if (!base) return "";
+  if (!occ?.cards?.length) return base;
+  return withCards ? `${base}(${occ.cards.length}卡: ${occ.cards.join(",")})` : `${base} (${occ.cards.length}卡)`;
+}
+
+export function formatOccupantSummary(occupants) {
+  if (!occupants?.length) return "";
+  const primary = formatOccupantEntry(occupants[0], false);
+  if (!primary) return "";
+  return occupants.length > 1 ? `${primary} +${occupants.length - 1}` : primary;
+}
+
+export function formatOccupantsTooltip(occupants) {
+  if (!occupants?.length) return "";
+  return occupants.map((occ) => formatOccupantEntry(occ, true)).filter(Boolean).join("、");
+}
+
 function groupOccupancy(node, group) {
   if (node.leased?.includes(group)) return "leased";
   if (node.confirmedIdle?.includes(group)) return "idle";
@@ -86,6 +105,7 @@ function ResourceLabel({ row, folded, changeFold, config, selectScope, showResou
   const { key, label, level, node, group, occupancy, worker, pool, height } = row;
   const GroupMark = folded[key] ? CaretRight : CaretDown;
   const flag = level === "group" ? flagFor(config, node, group) : config.flags[key];
+  const observeOnly = level === "pool" && config.observeOnlyPools?.[key];
   return <div className={`resource resource-${level} ${worker.toLowerCase()}`} style={{ height }}>
     {level === "group"
       ? <button className="tree-leaf" onClick={() => showResource(targetFor(node, group))}>
@@ -105,6 +125,7 @@ function ResourceLabel({ row, folded, changeFold, config, selectScope, showResou
           {level === "pool" && <span>（Pool）</span>}
         </button>}
     {flag && <span className="resource-flag" title={flag}> {flag === "暂停" ? "暂停调度" : flag}</span>}
+    {!flag && observeOnly && <span className="resource-flag resource-flag-observe" title="仅观测，不接受 Lite Actions 调度">仅观测</span>}
   </div>;
 }
 
@@ -116,16 +137,21 @@ function OccupancyHistory({ row, clockState, showResource }) {
     const start = Math.max(timelineStart, block.started_at / 60);
     const end = Math.min(timelineEnd, open ? now : (block.ended_at ?? block.last_busy_at) / 60);
     if (start > end || (open && start === end)) return null;
+    const summary = formatOccupantSummary(block.occupants);
+    const detailText = formatOccupantsTooltip(block.occupants);
     const lastBusy = timelineLabel(block.last_busy_at / 60, true);
     const ending = block.ended_at == null
       ? `最后确认占用 ${lastBusy}，释放时间未知`
       : `最后确认占用 ${lastBusy}，首次确认空闲 ${timelineLabel(block.ended_at / 60, true)}`;
-    const title = `${row.label} · ${externalOccupancyLabel} · 首次发现 ${timelineLabel(block.started_at / 60, true)} · ${ending}`;
-    return <button key={block.started_at} type="button" className={`occupancy-history occupancy-external${open ? " occupancy-history-open" : ""}`}
+    const title = `${row.label} · ${detailText ? `${detailText} · ` : `${externalOccupancyLabel} · `}首次发现 ${timelineLabel(block.started_at / 60, true)} · ${ending}`;
+    return <button key={block.started_at} type="button"
+      className={`occupancy-history occupancy-external${open ? " occupancy-history-open" : ""}${summary ? " occupancy-attributed" : ""}`}
       style={{ left: `${(start - timelineStart) / width * 100}%`, width: `${(end - start) / width * 100}%`,
         top: row.top + row.height / 2 - 4 }}
       title={title} aria-label={title}
-      onClick={() => showResource(targetFor(row.node, row.group), block.started_at)} />;
+      onClick={() => showResource(targetFor(row.node, row.group), block.started_at)}>
+      {summary && <span className="occupancy-bar-label">{summary}</span>}
+    </button>;
   });
 }
 
@@ -612,10 +638,11 @@ function ClusterControls({ target, state, config, open }) {
   </div>;
 }
 
-export function ResourceStatus({ health, configStatus, node, group, quarantined = false }) {
+export function ResourceStatus({ health, configStatus, node, group, quarantined = false, observeOnly = false }) {
   const occupancy = node && group ? groupOccupancy(node, group) : null;
   return <div className="resource-status">
     <Tag tone={health.tone}>{health.status}</Tag>
+    {observeOnly && <Tag tone="blue">仅观测</Tag>}
     {configStatus && <Tag tone="amber">{configStatus === "暂停" ? "暂停调度" : configStatus}</Tag>}
     {quarantined && <Tag tone="red">已隔离</Tag>}
     {occupancy === "external" && <Tag tone="amber">{occupancyLabels.external}</Tag>}
@@ -623,18 +650,77 @@ export function ResourceStatus({ health, configStatus, node, group, quarantined 
   </div>;
 }
 
-function ClusterRow({ target, status, nodes, config, canManage, open, showResource, node, group }) {
+function sameQrunPolicy(left, right) {
+  if (!left || !right) return false;
+  return left.day_timeout_min === right.day_timeout_min
+    && left.night_timeout_min === right.night_timeout_min
+    && left.night_start_hour === right.night_start_hour
+    && left.night_end_hour === right.night_end_hour;
+}
+
+export function formatQrunPolicySummary(policy, runtime) {
+  const effectiveMin = runtime?.effective_timeout_sec != null
+    ? Math.round(runtime.effective_timeout_sec / 60)
+    : null;
+  const effectiveText = effectiveMin != null ? `当前生效 ${effectiveMin}min` : "未上报实时超时";
+  const activePolicy = policy || runtime?.applied_policy || null;
+  const ruleText = activePolicy
+    ? `日 ${activePolicy.day_timeout_min}m / 夜 ${activePolicy.night_start_hour}:00-${activePolicy.night_end_hour}:00 ${activePolicy.night_timeout_min}m`
+    : "默认 30m";
+  const syncing = Boolean(policy && (!runtime?.applied_policy || !sameQrunPolicy(policy, runtime.applied_policy)));
+  return `${effectiveText}（${ruleText}）${syncing ? " · 同步中…" : ""}`;
+}
+
+function poolQrunDisplay(poolPolicy, members) {
+  const reported = members.map((member) => member.qrunRuntime).filter(Boolean);
+  const effectiveSecs = [...new Set(reported.map((item) => item.effective_timeout_sec).filter((value) => value != null))];
+  const fallbackApplied = reported.find((item) => item.applied_policy)?.applied_policy ?? null;
+  const allSynced = Boolean(poolPolicy && members.length > 0 && members.every((member) => {
+    const expected = member.qrunPolicy || poolPolicy;
+    return member.qrunRuntime?.applied_policy && sameQrunPolicy(expected, member.qrunRuntime.applied_policy);
+  }));
+  if (effectiveSecs.length <= 1) {
+    const effective_timeout_sec = effectiveSecs[0] ?? null;
+    const poolRuntime = effective_timeout_sec != null || fallbackApplied
+      ? { effective_timeout_sec, applied_policy: allSynced ? poolPolicy : fallbackApplied }
+      : null;
+    return formatQrunPolicySummary(poolPolicy, poolRuntime);
+  }
+  const effectiveText = `当前生效 ${effectiveSecs.map((sec) => `${Math.round(sec / 60)}min`).join(" / ")}`;
+  const activePolicy = poolPolicy || fallbackApplied;
+  const ruleText = activePolicy
+    ? `日 ${activePolicy.day_timeout_min}m / 夜 ${activePolicy.night_start_hour}:00-${activePolicy.night_end_hour}:00 ${activePolicy.night_timeout_min}m`
+    : "默认 30m";
+  return `${effectiveText}（${ruleText}）${poolPolicy && !allSynced ? " · 同步中…" : ""}`;
+}
+
+function ClusterRow({ target, status, nodes, config, canManage, open, showResource, node, group, observeOnly = false }) {
   const health = resourceHealth(node ? [node] : nodes, group);
   const quarantined = Boolean(group ? node.quarantinedGroups?.includes(group) : node?.quarantinedGroups?.length);
+  const poolKey = poolId(target.worker, target.pool);
+  const poolPolicy = config.poolMeta?.[poolKey]?.qrunPolicy || null;
+  const currentPolicy = node ? (node.qrunPolicy || poolPolicy) : poolPolicy;
+  const showNodeQrun = !node || !group || node.groups[0] === group;
+  const qrunSummary = observeOnly && showNodeQrun
+    ? (node ? formatQrunPolicySummary(currentPolicy, node.qrunRuntime) : poolQrunDisplay(poolPolicy, nodes || []))
+    : null;
+  const policyTarget = node ? targetFor(node) : target;
   return <tr>
     <td><button className={`resource-link ${group ? "group-link" : node ? "node-link" : ""}`} onClick={() => showResource(target)}>
       {group ? <><span className="mono">{displayNodeHost(node)}</span> 设备组 {group}</> : node ? <span className="mono">{displayNodeHost(node)}</span> : `Pool ${target.pool}`} <CaretRight size={13} />
     </button></td>
     <td>{node ? <span className="mono">{displayNodeHost(node)}</span> : <span className="subtle">—</span>}</td>
     <td>{group ? `${groupCardCount(node, group)} 卡` : node ? `${node.cards} 卡 · ${node.groups.length} 组` : `${nodes.length} 节点 · ${nodes.reduce((sum, member) => sum + member.cards, 0)} 卡`}</td>
-    <td><ResourceStatus health={health} configStatus={status} quarantined={quarantined} node={node} group={group} /></td>
+    <td>
+      <ResourceStatus health={health} configStatus={status} quarantined={quarantined} node={node} group={group} observeOnly={observeOnly} />
+      {qrunSummary && <small className="subtle">qrun 超时: {qrunSummary}</small>}
+    </td>
     <td className="subtle mono" title={group ? "该设备组上一次查到全部配置卡的时间" : "成员中最近一次查到配置卡的时间"}>{lastSeenDateTime(health.lastSeen)}</td>
-    {canManage && <td><ClusterControls target={target} state={status} config={config} open={open} /></td>}
+    {canManage && <td>{observeOnly
+      ? <div className="cluster-actions">
+          <button className="button small" disabled={Boolean(config.pending)} onClick={() => open({ type: "qrun-policy", target: policyTarget, policy: currentPolicy })}>配置超时</button>
+        </div>
+      : <ClusterControls target={target} state={status} config={config} open={open} />}</td>}
   </tr>;
 }
 
@@ -726,13 +812,14 @@ export function ClusterView({ config, nodes, clusterPools = [], clusterHistory =
 }
 
 function ClusterPool({ target, members, config, canManage, open, showResource }) {
-  const properties = { config, canManage, open, showResource };
+  const observeOnly = Boolean(config.observeOnlyPools?.[target.id] || members.some((node) => node.observeOnly));
+  const properties = { config, canManage, open, showResource, observeOnly };
   return <>
     <ClusterRow {...properties} target={target} nodes={members} status={config.flags[target.id]} />
-    {members.flatMap((node) => node.groups.length
+    {members.flatMap((node) => (node.groups.length
       ? node.groups.map((group) => <ClusterRow key={`${node.id}/${group}`} {...properties} node={node} group={group}
           target={targetFor(node, group)} status={flagFor(config, node, group)} />)
-      : [<ClusterRow key={node.id} {...properties} node={node} target={targetFor(node)} status={flagFor(config, node)} />])}
+      : [<ClusterRow key={node.id} {...properties} node={node} target={targetFor(node)} status={flagFor(config, node)} />]))}
   </>;
 }
 

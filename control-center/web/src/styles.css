@@ -193,6 +193,7 @@ code, .mono { font-family: var(--mono); font-size: .94em; letter-spacing: -.25px
 .resource-group-size, .resource-occupancy { flex: none; }
 .resource-occupancy { margin-inline-start: auto; width: 15px; height: 15px; border: 1px var(--occupancy-border-style, solid) var(--occupancy-stroke); border-radius: 3px; background: var(--occupancy-fill); }
 .resource-flag { font-size: 12px; color: var(--amber); white-space: nowrap; }
+.resource-flag-observe { color: var(--blue-text); }
 .lanes { position: relative; }
 .lane-worker, .lane-pool { background: var(--heading); }
 .lane-worker { border-top: 1px solid var(--chart-line); }
@@ -226,7 +227,9 @@ code, .mono { font-family: var(--mono); font-size: .94em; letter-spacing: -.25px
 /* The status marker sits below occupancy history so both stay clickable at any zoom. */
 .occupancy-marker { position: absolute; z-index: 3; width: 14px; height: 14px; padding: 0; transform: translate(-50%, -50%); border: 1px var(--occupancy-border-style, solid) var(--occupancy-stroke); border-radius: 4px; background: var(--occupancy-fill); }
 .occupancy-marker:hover { border-color: var(--accent); }
-.occupancy-history { position: absolute; min-width: 3px; height: 30px; padding: 0; transform: translateY(-50%); border: 1px solid var(--occupancy-stroke); border-radius: 4px; background: var(--occupancy-fill); }
+.occupancy-history { position: absolute; min-width: 3px; height: 30px; padding: 0; transform: translateY(-50%); border: 1px solid var(--occupancy-stroke); border-radius: 4px; background: var(--occupancy-fill); overflow: hidden; display: inline-flex; align-items: center; }
+.occupancy-attributed { --occupancy-fill: var(--yellow-bar); --occupancy-stroke: var(--yellow-stroke); color: var(--yellow-text); }
+.occupancy-bar-label { padding: 0 7px; font-size: 12px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 .occupancy-history-open { min-width: 0; border: 0; box-shadow: inset 0 0 0 1px var(--occupancy-stroke); }
 .occupancy-history:hover, .occupancy-history:focus-visible { --occupancy-stroke: var(--accent); }
 
@@ -276,6 +279,7 @@ code, .mono { font-family: var(--mono); font-size: .94em; letter-spacing: -.25px
 .inline-detail-columns .details > div { grid-template-columns: minmax(76px, 25%) minmax(0, 1fr); padding-block: 4px; }
 .inline-detail-columns .details > div:last-child { border-bottom: 0; }
 .inline-occupancy { min-width: 0; }
+.inline-cards { grid-column: 1 / -1; }
 .inline-occupancy .table-scroll { max-height: 15rem; overflow: auto; }
 .inline-occupancy .data-table :is(th, td) { padding: 5px 8px; font-size: 12px; white-space: nowrap; }
 @media (min-width: 1040px) {
