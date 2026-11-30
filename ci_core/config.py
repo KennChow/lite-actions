@@ -123,6 +123,8 @@ def validate_pools(pools, workers):
             raise ValueError("invalid pool visibility")
         if "qrun_policy" in pool:
             _validate_qrun_policy(pool["qrun_policy"], "pool")
+        if "qrun_only" in pool and type(pool["qrun_only"]) is not bool:
+            raise ValueError("qrun_only must be a boolean")
         if pool.get("owner") not in workers:
             raise ValueError("unknown pool owner")
         reclaim = pool.get("force_reclaim", False)
@@ -133,6 +135,8 @@ def validate_pools(pools, workers):
                 raise ValueError("paused must be true when specified")
             if "qrun_policy" in node:
                 _validate_qrun_policy(node["qrun_policy"], "node")
+            if "qrun_only" in node and type(node["qrun_only"]) is not bool:
+                raise ValueError("node qrun_only must be a boolean")
             for group in node.get("allocation_groups", []):
                 if "paused" in group and group["paused"] is not True:
                     raise ValueError("paused must be true when specified")

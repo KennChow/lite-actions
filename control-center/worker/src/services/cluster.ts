@@ -80,10 +80,11 @@ function validateGroup(raw: unknown, inventory: number[]): PoolGroup {
 function validateNode(raw: unknown, requireFingerprint: boolean) {
   const node = object(raw, "node");
   const allowed = ["host_id","ssh","host_ssh","broadcast_ssh","node_ip","network_interface","device_ids","allocation_groups",
-    "capabilities","machine_fingerprint","environments","paused","occupancy_policy","priority","pythonpath","qrun_policy"];
+    "capabilities","machine_fingerprint","environments","paused","occupancy_policy","priority","pythonpath","qrun_policy","qrun_only"];
   if (Object.keys(node).some(key => !allowed.includes(key))) invalid("node fields");
   paused(node);
   if (node.qrun_policy !== undefined) node.qrun_policy = validateQrunPolicy(node.qrun_policy);
+  if (node.qrun_only !== undefined && typeof node.qrun_only !== "boolean") invalid("node qrun_only");
   hostId(node.host_id);
   string(node.ssh, "ssh", 101, ALIAS);
   if (node.host_ssh != null) string(node.host_ssh, "host_ssh", 101, ALIAS);
@@ -138,7 +139,8 @@ function validatePools(pools: Pools) {
     if (pool.observe_only === true && pool.enabled !== false) invalid("observe_only pool must have enabled=false");
     if (pool.visibility !== undefined) member(pool.visibility, "visibility", ["public", "authenticated"] as const);
     if (pool.qrun_policy !== undefined) validateQrunPolicy(pool.qrun_policy);
-    const allowed = ["type","owner","enabled","paused","observe_only","visibility","qrun_policy","force_reclaim",
+    if (pool.qrun_only !== undefined && typeof pool.qrun_only !== "boolean") invalid("pool qrun_only");
+    const allowed = ["type","owner","enabled","paused","observe_only","visibility","qrun_policy","qrun_only","force_reclaim",
       "process_indexing","nodes","max_jobs_per_host","notes","verified_multinode_allocations","default_docker"];
     if (Object.keys(pool).some(key => !allowed.includes(key))) invalid("pool fields");
     if (pool.max_jobs_per_host != null) integer(pool.max_jobs_per_host, "max_jobs_per_host", 1, 64);
@@ -171,12 +173,22 @@ function validatePools(pools: Pools) {
 }
 
 type ClusterOp = "PAUSE" | "RESUME" | "DRAIN" | "ADD_POOL" | "ADD_NODE" | "ADD_DEVICE_GROUP" |
-  "DELETE_POOL" | "DELETE_NODE" | "DELETE_DEVICE_GROUP" | "SET_OCCUPANCY_POLICY" | "SET_QRUN_POLICY";
+  "DELETE_POOL" | "DELETE_NODE" | "DELETE_DEVICE_GROUP" | "SET_OCCUPANCY_POLICY" | "SET_QRUN_POLICY" | "SET_QRUN_ONLY";
 
-function operate(old: Pools, input: Record<string, unknown>): Pools {
+function resolveQrunOnlyFlag(input: Record<string, unknown>): boolean {
+  const raw = input.qrun_only !== undefined
+    ? input.qrun_only
+    : (input.value && typeof input.value === "object" && !Array.isArray(input.value)
+      ? (input.value as Record<string, unknown>).qrun_only
+      : input.value);
+  if (typeof raw !== "boolean") invalid("qrun_only");
+  return raw;
+}
+
+function operate(old: Pools, input: Record<string, unknown>): {pools: Pools; operationSummary: Record<string, unknown>} {
   const pools = structuredClone(old);
   const op = member(input.op, "operation", ["PAUSE","RESUME","DRAIN","ADD_POOL","ADD_NODE","ADD_DEVICE_GROUP",
-    "DELETE_POOL","DELETE_NODE","DELETE_DEVICE_GROUP","SET_OCCUPANCY_POLICY","SET_QRUN_POLICY"] as const) as ClusterOp;
+    "DELETE_POOL","DELETE_NODE","DELETE_DEVICE_GROUP","SET_OCCUPANCY_POLICY","SET_QRUN_POLICY","SET_QRUN_ONLY"] as const) as ClusterOp;
   const name = string(input.pool, "pool", 64, POOL);
   if (!name || ["__proto__","constructor","prototype"].includes(name)) invalid("pool");
   const pool = Object.hasOwn(pools, name) ? pools[name] : undefined;
@@ -185,46 +197,55 @@ function operate(old: Pools, input: Record<string, unknown>): Pools {
     const value = object(input.value, "pool value");
     for (const node of array(value.nodes, "nodes", 64)) validateNode(node, true);
     pools[name] = value as unknown as Pool;
-    return pools;
+    return {pools, operationSummary: {op, pool: name}};
   }
   if (!pool) throw new HttpError(404, "POOL_NOT_FOUND");
   if (op === "ADD_NODE") {
-    pool.nodes.push(validateNode(input.value, true));
-    return pools;
+    const node = validateNode(input.value, true);
+    pool.nodes.push(node);
+    return {pools, operationSummary: {op, pool: name, host_id: node.host_id}};
   }
   if (op === "DELETE_POOL") {
     delete pools[name];
-    return pools;
+    return {pools, operationSummary: {op, pool: name}};
   }
-  if (op === "SET_QRUN_POLICY") {
+  if (op === "SET_QRUN_POLICY" || op === "SET_QRUN_ONLY") {
+    if (op === "SET_QRUN_ONLY" && !pool.observe_only) throw new HttpError(403, "OBSERVE_ONLY_REQUIRED");
     const policyScope = member(input.scope, "scope", ["pool", "node"] as const);
-    const policy = validateQrunPolicy(input.qrun_policy ?? input.value);
+    const isOnly = op === "SET_QRUN_ONLY";
+    const field = isOnly ? "qrun_only" : "qrun_policy";
+    const value = isOnly ? resolveQrunOnlyFlag(input) : validateQrunPolicy(input.qrun_policy ?? input.value);
+    const clearOverrides = isOnly ? input.clear_node_overrides !== false : input.clear_node_overrides === true;
+    let targetHost: string | undefined;
     if (policyScope === "pool") {
-      pool.qrun_policy = policy;
-      if (input.clear_node_overrides === true) {
-        for (const item of pool.nodes) delete item.qrun_policy;
-      }
+      pool[field] = value as never;
+      if (clearOverrides) for (const item of pool.nodes) delete item[field];
     } else {
-      const host = hostId(input.host_id);
-      const node = pool.nodes.find(item => item.host_id === host);
+      targetHost = hostId(input.host_id);
+      const node = pool.nodes.find(item => item.host_id === targetHost);
       if (!node) throw new HttpError(404, "NODE_NOT_FOUND");
-      node.qrun_policy = policy;
+      node[field] = value as never;
     }
-    return pools;
+    return {
+      pools,
+      operationSummary: {op, pool: name, scope: policyScope, ...(targetHost ? {host_id: targetHost} : {}), [field]: value},
+    };
   }
 
   const scope = op === "PAUSE" || op === "RESUME" || op === "DRAIN"
     ? member(input.scope, "scope", ["pool","node","device_group"] as const)
     : op === "DELETE_NODE" || op === "SET_OCCUPANCY_POLICY" ? "node" : "device_group";
   let target: Pool | PoolNode | PoolGroup = pool;
+  let targetHost: string | undefined;
   if (scope !== "pool") {
     const host = hostId(input.host_id);
+    targetHost = host;
     const node = pool.nodes.find(item => item.host_id === host);
     if (!node) throw new HttpError(404, "NODE_NOT_FOUND");
     target = node;
     if (op === "ADD_DEVICE_GROUP") {
       (node.allocation_groups ??= []).push(validateGroup(input.value, node.device_ids ?? []));
-      return pools;
+      return {pools, operationSummary: {op, pool: name, scope, host_id: host}};
     }
     if (op === "SET_OCCUPANCY_POLICY") {
       const policy = member(
@@ -233,12 +254,12 @@ function operate(old: Pools, input: Record<string, unknown>): Pools {
         ["wait", "preempt"] as const,
       );
       node.occupancy_policy = policy;
-      return pools;
+      return {pools, operationSummary: {op, pool: name, scope, host_id: host, occupancy_policy: policy}};
     }
     if (op === "DELETE_NODE") {
       pool.nodes = pool.nodes.filter(item => item !== node);
       pool.verified_multinode_allocations = pool.verified_multinode_allocations?.filter(bundle => !bundle.some(part => part.host_id === host));
-      return pools;
+      return {pools, operationSummary: {op, pool: name, scope, host_id: host}};
     }
     if (scope === "device_group") {
       const wanted = JSON.stringify(devices(input.devices));
@@ -249,7 +270,7 @@ function operate(old: Pools, input: Record<string, unknown>): Pools {
         node.allocation_groups = node.allocation_groups!.filter(item => item !== group);
         pool.verified_multinode_allocations = pool.verified_multinode_allocations?.filter(bundle =>
           !bundle.some(part => part.host_id === host && JSON.stringify([...part.devices].sort((a,b) => a-b)) === wanted));
-        return pools;
+        return {pools, operationSummary: {op, pool: name, scope, host_id: host}};
       }
     }
   }
@@ -269,7 +290,7 @@ function operate(old: Pools, input: Record<string, unknown>): Pools {
       delete target.paused;
     }
   }
-  return pools;
+  return {pools, operationSummary: {op, pool: name, scope, ...(targetHost ? {host_id: targetHost} : {})}};
 }
 
 function assertMigration(effective: Pools, next: Pools) {
@@ -292,6 +313,7 @@ async function plan(context: Context, input: Record<string, unknown>, rollback =
   const old = JSON.parse(base.config_json) as Pools;
   let rollbackFrom: number | null = null;
   let next: Pools;
+  let operationSummary: Record<string, unknown> | null = null;
   const operation = rollback ? null : object(input.operation, "operation");
   const operationName = operation ? String(operation.op) : null;
   const target = operation && ["DRAIN", "RESUME", "DELETE_POOL", "DELETE_NODE", "DELETE_DEVICE_GROUP"].includes(operationName ?? "")
@@ -302,7 +324,7 @@ async function plan(context: Context, input: Record<string, unknown>, rollback =
     if (!restored) throw new HttpError(404, "CONFIG_NOT_FOUND");
     next = JSON.parse(restored);
   } else {
-    next = operate(old, operation!);
+    ({pools: next, operationSummary} = operate(old, operation!));
   }
   validatePools(next);
   assertMigration(old, next);
@@ -445,6 +467,7 @@ async function plan(context: Context, input: Record<string, unknown>, rollback =
   });
   return {
     preview: {...edit, blocking_reasons, preview_hash}, config_json, sha, zones, drain, rollbackFrom,
+    operationSummary,
     drainTarget: target, drainAction: operationName === "DRAIN" ? "DRAIN" :
       operationName === "RESUME" ? "RESUME" : operationName?.startsWith("DELETE") ? "DELETE" : null,
   };
@@ -465,9 +488,13 @@ async function publish(context: Context, edit: Edit) {
     : target && (edit.drainAction === "RESUME" || edit.drainAction === "DELETE")
       ? db.prepare("DELETE FROM cluster_drain_targets WHERE target_key=?").bind(target.target_key)
       : null;
+  const diffSummary = {
+    ...edit.preview,
+    ...(edit.operationSummary ? {operation: edit.operationSummary} : {}),
+  };
   const status = await db.batch([
     db.prepare(`INSERT INTO pools_configs(revision,sha256,config_json,diff_summary_json,created_by,created_at,rollback_from_rev)
-      VALUES (?,?,?,?,?,?,?)`).bind(revision, edit.sha, edit.config_json, JSON.stringify(edit.preview),
+      VALUES (?,?,?,?,?,?,?)`).bind(revision, edit.sha, edit.config_json, JSON.stringify(diffSummary),
       actor, context.now, edit.rollbackFrom),
     ...edit.zones.map((zone, i) => db.prepare(`
       INSERT INTO commands(cmd_id,worker_id,cmd_type,payload_json,status,created_by,created_at)
@@ -476,7 +503,14 @@ async function publish(context: Context, edit: Edit) {
         drain_target: target?.target_key ?? null, drain_cancel_keys: edit.drain.get(zone) ?? []}), actor, context.now)),
     ...(drainMutation ? [drainMutation] : []),
     await auditStatement(context, edit.rollbackFrom ? "ROLLBACK_CLUSTER" : "PUBLISH_CLUSTER", "configuration", String(revision),
-      {summary: {sha256: edit.sha, affected_workers: edit.zones}}),
+      {
+        summary: {
+          sha256: edit.sha,
+          affected_workers: edit.zones,
+          ...(edit.operationSummary ? {operation: edit.operationSummary} : {}),
+          ...(edit.rollbackFrom ? {rollback_from_rev: edit.rollbackFrom} : {}),
+        },
+      }),
   ]).catch(error => {
     if (String(error).includes("UNIQUE constraint failed: pools_configs.revision")) throw new HttpError(409, "REVISION_CONFLICT");
     throw error;
@@ -509,8 +543,8 @@ export async function cluster(context: Context) {
     db.prepare("SELECT * FROM device_group_states"),
     db.prepare(`SELECT worker_id,target_pool,allocation_json FROM tasks_active
       WHERE phase IN ('RESERVED','STAGING','RUNNING','CLEANING')`),
-    db.prepare("SELECT pool_name,host_id,qrun_effective_timeout_sec,qrun_policy_json,reported_at FROM host_runtime_states"),
-    ...(context.principal ? [db.prepare(`SELECT revision,sha256,created_at,created_by,rollback_from_rev
+    db.prepare("SELECT pool_name,host_id,qrun_effective_timeout_sec,qrun_policy_json,qrun_only,reported_at FROM host_runtime_states"),
+    ...(context.principal ? [db.prepare(`SELECT revision,sha256,created_at,created_by,rollback_from_rev,diff_summary_json
       FROM pools_configs ORDER BY revision DESC LIMIT 50`)] : []),
   ]);
   const revision = results[0].results?.[0] as Revision | undefined;
@@ -525,7 +559,7 @@ export async function cluster(context: Context) {
     .map(row => ({worker_id: row.worker_id, target_pool: row.target_pool, allocation: JSON.parse(row.allocation_json || "[]") as RawAllocation[]}));
   const runtimeRows = (results[6].results ?? []) as Array<{
     pool_name: string; host_id: string; qrun_effective_timeout_sec: number | null;
-    qrun_policy_json: string | null; reported_at: number;
+    qrun_policy_json: string | null; qrun_only: number | null; reported_at: number;
   }>;
   const runtimeMap = new Map<string, HostQrunRuntime>(runtimeRows.map(row => {
     let applied_policy: QrunPolicy | null = null;
@@ -535,6 +569,7 @@ export async function cluster(context: Context) {
     return [JSON.stringify([row.pool_name, row.host_id]), {
       effective_timeout_sec: row.qrun_effective_timeout_sec ?? null,
       applied_policy,
+      qrun_only: row.qrun_only == null ? null : Boolean(row.qrun_only),
       reported_at: row.reported_at ?? null,
     }];
   }));
@@ -587,6 +622,7 @@ export async function cluster(context: Context) {
             health: nodeHealth,
             last_online_at: nodeHealth.last_online_at,
             qrun_policy: node.qrun_policy ?? null,
+            qrun_only: node.qrun_only ?? null,
             ...(qrunRuntime ? {qrun_runtime: qrunRuntime} : {}),
             allocation_groups,
           };
@@ -597,6 +633,7 @@ export async function cluster(context: Context) {
           observe_only: Boolean(value.observe_only),
           visibility: value.visibility ?? "public",
           qrun_policy: value.qrun_policy ?? null,
+          qrun_only: value.qrun_only ?? true,
           paused: !value.observe_only && value.enabled === false || Boolean(value.paused),
           draining: isPoolDraining(poolName),
           health: poolHealth,
@@ -648,6 +685,22 @@ export async function cluster(context: Context) {
           nodes,
         }];
       })));
+  const history = context.principal
+    ? ((results[7]?.results ?? []) as Array<{
+        revision: number; sha256: string; created_at: number; created_by: string;
+        rollback_from_rev: number | null; diff_summary_json?: string | null;
+      }>).map(({diff_summary_json, ...row}) => {
+        let operation: unknown = null;
+        if (diff_summary_json) {
+          try {
+            operation = (JSON.parse(diff_summary_json) as {operation?: unknown}).operation ?? null;
+          } catch {
+            operation = null;
+          }
+        }
+        return {...row, operation};
+      })
+    : undefined;
   return {revision: revision?.revision ?? 0, sha256: revision?.sha256 ?? null, config,
     workers: ZONES.map(worker_id => {
       const worker = workerRows.find(row => row.worker_id === worker_id);
@@ -659,6 +712,6 @@ export async function cluster(context: Context) {
         offline: !worker || context.now - worker.last_heartbeat_at > 90, status: command?.status ?? null,
         ...(context.principal ? {error_msg: command?.error_msg ?? null} : {}),
       };
-    }), ...(context.principal ? {history: results[7]?.results ?? []} : {}),
+    }), ...(history ? {history} : {}),
   };
 }

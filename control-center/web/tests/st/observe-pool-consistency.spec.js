@@ -117,3 +117,47 @@ test("newly added observe-only pool renders consistently on #/pools with dominan
   await expect(cardsTable.locator("tr", { hasText: "NPU 6" })).toContainText("空闲");
   await expect(cardsTable.locator("tr", { hasText: "NPU 7" })).toContainText("空闲");
 });
+
+test("admin can toggle qrun only switch with tooltip and record history and audit", async ({ page }) => {
+  await loginAsSuper(page);
+  const createAdmin = await page.request.post("/api/v1/admin/users", {
+    data: { username: "ops-ui-test" },
+  });
+  expect(createAdmin.ok()).toBe(true);
+  const adminCreds = await createAdmin.json();
+  await page.request.post("/api/v1/auth/logout");
+  const adminLogin = await page.request.post("/api/v1/auth/login", {
+    data: { username: adminCreds.username, secret: adminCreds.secret_once },
+  });
+  expect(adminLogin.ok()).toBe(true);
+
+  await page.goto("/#/cluster");
+  const rows = page.locator(".cluster-table tbody tr");
+  const observePoolRow = rows.filter({ has: page.getByRole("button", { name: "Pool private_observe_blue", exact: true }) });
+  const observeBusyRow = rows.filter({ has: page.getByRole("button", { name: /192\.0\.2\.11:10291 设备组 0–7/ }) });
+
+  const expectedTooltip = "此场景下面会每10秒自动kill非Qrun拉起的进程，可以点击暂停和开始";
+  const poolSwitch = observePoolRow.getByRole("switch", { name: /qrun only/ });
+  const nodeSwitch = observeBusyRow.getByRole("switch", { name: /qrun only/ });
+  await expect(poolSwitch).toHaveAttribute("title", expectedTooltip);
+  await expect(nodeSwitch).toHaveAttribute("title", expectedTooltip);
+  await expect(nodeSwitch).toHaveAttribute("aria-checked", "true");
+
+  // Pause qrun only on 192.0.2.11:10291.
+  await nodeSwitch.click();
+  await expect(nodeSwitch).toHaveAttribute("aria-checked", "false");
+  await expect(observeBusyRow).toContainText("qrun only: 已暂停");
+  await expect(observePoolRow).toContainText("qrun only: 部分开启 (1/2)");
+
+  const historySection = page.locator("section[aria-label='历史配置版本']");
+  await expect(historySection).toContainText("发布 · qrun only 暂停（private_observe_blue / 192.0.2.11:10291）");
+
+  const auditSection = page.locator("section[aria-label='操作审计']");
+  await expect(auditSection).toContainText("ops-ui-test");
+  await expect(auditSection).toContainText("qrun only 暂停（private_observe_blue / 192.0.2.11:10291）");
+
+  // Resume qrun only on 192.0.2.11:10291.
+  await nodeSwitch.click();
+  await expect(nodeSwitch).toHaveAttribute("aria-checked", "true");
+  await expect(auditSection).toContainText("qrun only 开始（private_observe_blue / 192.0.2.11:10291）");
+});

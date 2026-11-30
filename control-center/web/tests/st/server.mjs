@@ -24,26 +24,33 @@ const blueHost2 = "192.0.2.4:22";
 const yellowHost = "192.0.2.2:22";
 const pool = "blue_pool";
 const repo = "depeng1994/lite-actions";
-const node = (host_id, devices) => ({ host_id, allocation_groups: devices.map((ids) => ({ devices: ids, verified: true })) });
+const node = (host_id, devices) => ({
+  host_id,
+  ssh: host_id,
+  device_ids: devices.length ? [...new Set(devices.flat())].sort((a, b) => a - b) : [0, 1],
+  allocation_groups: devices.map((ids) => ({ devices: ids, verified: true })),
+});
 const observePool = "private_observe_blue";
 const observeHostIdle = "192.0.2.10:10290";
 const observeHostBusy = "192.0.2.11:10291";
 const qrunPolicy = { day_timeout_min: 30, night_timeout_min: 120, night_start_hour: 22, night_end_hour: 8 };
 const pools = {
-  [pool]: { owner: "blue", enabled: true, type: "ascend-a3", nodes: [node(host, groups), node(blueHost2, [[0, 1], [10, 11]]), node("192.0.2.3:22", [])] },
+  [pool]: { owner: "blue", enabled: true, type: "ascend-a3", process_indexing: "card-die", nodes: [node(host, groups), node(blueHost2, [[0, 1], [10, 11]]), node("192.0.2.3:22", [])] },
   [observePool]: {
     owner: "blue",
     enabled: false,
     observe_only: true,
     visibility: "authenticated",
     type: "ascend-a5",
+    process_indexing: "card",
+    qrun_only: true,
     qrun_policy: qrunPolicy,
     nodes: [
       node(observeHostIdle, [[0, 1, 2, 3, 4, 5, 6, 7]]),
       node(observeHostBusy, [[0, 1, 2, 3, 4, 5, 6, 7]]),
     ],
   },
-  yellow_pool: { owner: "yellow", enabled: true, type: "ascend-a5", nodes: [node(yellowHost, [[0, 1]])] },
+  yellow_pool: { owner: "yellow", enabled: true, type: "ascend-a5", process_indexing: "card", nodes: [node(yellowHost, [[0, 1]])] },
 };
 raw.prepare("INSERT INTO pools_configs VALUES(1,'fixture',?,'{}','test',?,NULL)").run(JSON.stringify(pools), ago(300));
 raw.close();
@@ -237,7 +244,7 @@ await postHostHeartbeat({
   pool: observePool,
   host_id: observeHostIdle,
   samples: [{ ts: now, cards: idleCards }],
-  qrun_runtime: { effective_timeout_sec: 1800, applied_policy: qrunPolicy },
+  qrun_runtime: { effective_timeout_sec: 1800, applied_policy: qrunPolicy, qrun_only: true },
 });
 await postHostHeartbeat({
   pool: observePool,
@@ -246,7 +253,7 @@ await postHostHeartbeat({
     { ts: ago(2), cards: mixedCards },
     { ts: now, cards: mixedCards },
   ],
-  qrun_runtime: { effective_timeout_sec: 1800, applied_policy: qrunPolicy },
+  qrun_runtime: { effective_timeout_sec: 1800, applied_policy: qrunPolicy, qrun_only: true },
 });
 DB.close();
 

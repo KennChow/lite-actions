@@ -1,7 +1,7 @@
 import { ArrowRight, ArrowSquareOut, ArrowUp, Check, Copy, Pause, ShieldCheck, StopCircle, Warning } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { allocationEntries, clock, dateFormatter, dateTimeSecondFormatter, displayNodeHost, flagFor, impactOf, plannedTime, runs, workflowKey } from "./formal-data.js";
-import { Details, DialogActions, DialogClose, formatOccupantsTooltip, formatQrunPolicySummary, ResourceStatus, Status, Tag } from "./Views.jsx";
+import { Details, DialogActions, DialogClose, formatOccupantsTooltip, formatQrunOnlySummary, formatQrunPolicySummary, ResourceStatus, Status, Tag } from "./Views.jsx";
 import { lastSeenDateTime, resourceHealth } from "./resource-health.js";
 import { clusterPreview, getTaskDetail } from "./control-api.js";
 import { commandStatusLabel, commandStatusTone } from "./command-status.js";
@@ -326,6 +326,16 @@ const blockingReasonLabel = (code) => ({
   NODE_QUARANTINED: "存在未解除隔离的设备组，请先上主机运行 reconcile.py 处理",
 }[code] || code);
 
+export function buildScopedOperation(op, target, extra = {}) {
+  return {
+    op,
+    scope: target.node ? "node" : "pool",
+    pool: target.pool,
+    ...(target.node ? { host_id: target.node } : {}),
+    ...extra,
+  };
+}
+
 export function buildClusterOperation(target, action) {
   const devices = target.group?.match(/\d+/g)?.map(Number);
   const scope = target.group ? "device_group" : target.node ? "node" : "pool";
@@ -419,6 +429,9 @@ export function ResourceDetail({ id, target, blockStart, cases, nodes, config, c
         ...(observeOnly ? [["调度模式", "仅观测（不接受 Lite Actions 调度）"]] : []),
         ...(node?.observeOnly && (node.qrunRuntime || node.qrunPolicy)
           ? [["qrun-next 超时", formatQrunPolicySummary(node.qrunPolicy, node.qrunRuntime)]]
+          : []),
+        ...(node?.observeOnly
+          ? [["qrun only", formatQrunOnlySummary(node.qrunOnly, node.qrunRuntime)]]
           : []),
         ["容器绑定", node?.binding], ["当前 / 期望版本", `r${config.applied[target.worker] ?? "—"} / r${config.desired}`],
         ["最近在线时间", lastSeenDateTime(health.lastSeen)],

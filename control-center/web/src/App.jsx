@@ -1,10 +1,10 @@
 import { Moon, Sun } from "@phosphor-icons/react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import liteActionsIcon from "./assets/lite-actions-icon.png";
-import { ClusterView, PoolsView, UsersView } from "./Views.jsx";
+import { ClusterView, formatClusterOperationDetail, PoolsView, UsersView } from "./Views.jsx";
 import { ModelsView } from "./ModelsView.jsx";
 import {
-  AddNodeDialog, buildClusterOperation, CancelDialog, CancellationReceipt, CaseDialog, ConfigDialog, DeleteUserDialog, ExpediteDialog,
+  AddNodeDialog, buildClusterOperation, buildScopedOperation, CancelDialog, CancellationReceipt, CaseDialog, ConfigDialog, DeleteUserDialog, ExpediteDialog,
   HistoryDialog, LoginForm, NewUserDialog, PriorityReceipt, QrunPolicyDialog, ResourceDetail, ResetUserKeyDialog, UserKeyDialog,
 } from "./Dialogs.jsx";
 import { dateTimeSecondFormatter, initialCases, initialNodes, initialQueueOrder, poolId, repositories, runs, timelineRuns, workflowKey } from "./formal-data.js";
@@ -62,6 +62,7 @@ function mapAuditRecord(record) {
     area,
     action: record.action,
     target: record.target_id,
+    detail: formatClusterOperationDetail(record.summary?.operation),
     result: record.error_msg ? `${record.result} (${record.error_msg})` : record.result,
   };
 }
@@ -458,7 +459,7 @@ export function App() {
     } catch { later(() => pollCancellation(run, cancelId), 5000); }
   };
 
-  const publishConfig = async (target, action, addedNode, precomputedHash = null, extraOp = null) => {
+  const publishConfig = async (target, action, { addedNode = null, previewHash: precomputedHash = null, operation: extraOp = null } = {}) => {
     if (!canManage || dataMode !== "live" || config.pending) return;
     const operation = extraOp
       ? extraOp
@@ -482,7 +483,13 @@ export function App() {
       setConfig((previous) => ({...previous, desired: sync.revision, pending: null,
         workerStatus: {...previous.workerStatus, [target.worker]: {...previous.workerStatus?.[target.worker], desired: sync.revision}},
       }));
-      notify(extraOp?.op === "SET_QRUN_POLICY" ? `超时策略 r${sync.revision} 已发布` : `配置 r${sync.revision} 已提交，等待 Worker 应用`);
+      notify(
+        extraOp?.op === "SET_QRUN_ONLY"
+          ? `qrun only 已${extraOp.qrun_only ? "开始" : "暂停"}（r${sync.revision}）`
+          : extraOp?.op === "SET_QRUN_POLICY"
+            ? `超时策略 r${sync.revision} 已发布`
+            : `配置 r${sync.revision} 已提交，等待 Worker 应用`,
+      );
       const snapshot = await loadControlCenter(access);
       applySnapshot(snapshot);
       refreshAudits();
@@ -545,11 +552,17 @@ export function App() {
     } catch (error) { notify(error.message); }
   };
 
+  const toggleQrunOnly = (target, nextEnabled) => publishConfig(
+    target,
+    nextEnabled ? "开始 qrun only" : "暂停 qrun only",
+    { operation: buildScopedOperation("SET_QRUN_ONLY", target, { qrun_only: nextEnabled }) },
+  );
+
   const viewProps = {
     nodes, clusterPools, clusterHistory, cases, timelineCases, config, queueVersion,
     history, historyLoading, historyLoaded: Boolean(historyPage), historyHasMore: Boolean(historyPage?.hasMore),
     historyTotal: historyPage?.historyTotal ?? 0, truncatedByCapacity, purgedNotice, loadMoreHistory,
-    rollbackCluster, canManage, access, open, go, audit, live: dataMode === "live",
+    rollbackCluster, toggleQrunOnly, canManage, access, open, go, audit, live: dataMode === "live",
   };
   const item = modal?.caseId && cases.find(({ id }) => id === modal.caseId);
   const run = modal?.runKey && runs.find((candidate) => workflowKey(candidate) === modal.runKey);
@@ -585,17 +598,13 @@ export function App() {
     {modal?.type === "priority-receipt" && run && priorities[workflowKey(run)] && <PriorityReceipt run={run}
       receipt={priorities[workflowKey(run)]} close={close} />}
     {modal?.type === "config" && canManage && <ConfigDialog {...dialogProps} target={modal.target} action={modal.action}
-      confirm={(previewHash) => publishConfig(modal.target, modal.action, null, previewHash)} />}
+      confirm={(previewHash) => publishConfig(modal.target, modal.action, { previewHash })} />}
     {modal?.type === "add-node" && canManage && <AddNodeDialog worker={modal.worker} nodes={clusterNodes} close={close}
-      save={(node) => publishConfig({ id: poolId(node.worker, node.pool), worker: node.worker, label: node.id }, "新增", node)} />}
+      save={(node) => publishConfig({ id: poolId(node.worker, node.pool), worker: node.worker, label: node.id }, "新增", { addedNode: node })} />}
     {modal?.type === "qrun-policy" && canManage && <QrunPolicyDialog target={modal.target}
       currentPolicy={modal.policy} close={close}
-      save={(target, policy) => publishConfig(target, "配置超时", null, null, {
-        op: "SET_QRUN_POLICY",
-        scope: target.node ? "node" : "pool",
-        pool: target.pool,
-        ...(target.node ? { host_id: target.node } : {}),
-        qrun_policy: policy,
+      save={(target, policy) => publishConfig(target, "配置超时", {
+        operation: buildScopedOperation("SET_QRUN_POLICY", target, { qrun_policy: policy }),
       })} />}
     {modal?.type === "new-user" && isSuper && <NewUserDialog accounts={accounts} create={createUser} close={close} />}
     {modal?.type === "user-key" && isSuper && user && user.key && <UserKeyDialog account={user} close={close} />}

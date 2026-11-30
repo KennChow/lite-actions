@@ -1040,14 +1040,20 @@ export async function ingestHostHeartbeat(context: Context, input: Input) {
     const runtime = object(input.qrun_runtime, "qrun_runtime");
     const effectiveSec = nullableInt(runtime.effective_timeout_sec ?? null, "effective_timeout_sec", 1);
     const appliedPolicy = runtime.applied_policy == null ? null : validateQrunPolicy(runtime.applied_policy);
+    let qrunOnly: number | null = null;
+    if (runtime.qrun_only != null) {
+      if (typeof runtime.qrun_only !== "boolean") invalid("qrun_only");
+      qrunOnly = runtime.qrun_only ? 1 : 0;
+    }
     statements.push(db.prepare(`
-      INSERT INTO host_runtime_states(pool_name,host_id,qrun_effective_timeout_sec,qrun_policy_json,reported_at)
-      VALUES (?,?,?,?,?)
+      INSERT INTO host_runtime_states(pool_name,host_id,qrun_effective_timeout_sec,qrun_policy_json,qrun_only,reported_at)
+      VALUES (?,?,?,?,?,?)
       ON CONFLICT(pool_name,host_id) DO UPDATE SET
         qrun_effective_timeout_sec=excluded.qrun_effective_timeout_sec,
         qrun_policy_json=excluded.qrun_policy_json,
+        qrun_only=COALESCE(excluded.qrun_only,host_runtime_states.qrun_only),
         reported_at=excluded.reported_at
-    `).bind(poolName, nodeHostId, effectiveSec, appliedPolicy ? JSON.stringify(appliedPolicy) : null, context.now));
+    `).bind(poolName, nodeHostId, effectiveSec, appliedPolicy ? JSON.stringify(appliedPolicy) : null, qrunOnly, context.now));
   }
 
   if (statements.length) await db.batch(statements);
@@ -1055,5 +1061,6 @@ export async function ingestHostHeartbeat(context: Context, input: Input) {
     ok: true,
     server_time: context.now,
     qrun_policy: node.qrun_policy ?? poolObj.qrun_policy ?? null,
+    qrun_only: node.qrun_only ?? poolObj.qrun_only ?? true,
   };
 }
