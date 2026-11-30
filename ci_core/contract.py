@@ -15,6 +15,8 @@ import re
 TORCHTITAN_REPO = "cann-framework/torchtitan-npu"
 VLLM_REPO = "cann-framework/vllm-ascend"
 SELF_REPO = "depeng1994/lite-actions"
+PRELAUNCH_BUSY_EXIT = 75
+RANK_DISPATCH_MARKER = "RANK_DISPATCH_READY"
 SELF_WORKFLOW = "lite_actions_self_smoke.yml"
 PR_SMOKE_WORKFLOW = "lite_actions_pr_smoke.yml"
 SUPPORTED_REPOS = frozenset({TORCHTITAN_REPO, VLLM_REPO, SELF_REPO})
