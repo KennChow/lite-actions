@@ -650,6 +650,46 @@ export function ResourceStatus({ health, configStatus, node, group, quarantined 
   </div>;
 }
 
+const QRUN_ONLY_TOOLTIP = "此场景下面会每10秒自动kill非Qrun拉起的进程，可以点击暂停和开始";
+
+export function formatClusterOperationDetail(op) {
+  if (!op || typeof op !== "object") return "";
+  if (op.op === "SET_QRUN_ONLY") {
+    return `qrun only ${op.qrun_only ? "开始" : "暂停"}（${op.pool}${op.host_id ? ` / ${op.host_id}` : " · 整池"}）`;
+  }
+  if (op.op === "SET_QRUN_POLICY") {
+    return `qrun 超时策略（${op.pool}${op.host_id ? ` / ${op.host_id}` : " · 整池"}）`;
+  }
+  if (op.op && op.pool) {
+    return `${op.op}（${op.pool}${op.host_id ? ` / ${op.host_id}` : ""}）`;
+  }
+  return "";
+}
+
+export function formatQrunOnlySummary(enabled, runtime) {
+  const target = enabled !== false;
+  const base = target ? "运行中" : "已暂停";
+  const syncing = runtime?.qrun_only != null && runtime.qrun_only !== target;
+  return syncing ? `${base} · 同步中…` : base;
+}
+
+function QrunOnlySwitch({ checked, mixed = false, disabled = false, onToggle }) {
+  const stateLabel = mixed ? "部分开启" : checked ? "运行中" : "已暂停";
+  return <button
+    type="button"
+    role="switch"
+    aria-checked={checked}
+    className={`qrun-switch ${checked ? "is-on" : "is-off"}${mixed ? " is-mixed" : ""}`}
+    title={QRUN_ONLY_TOOLTIP}
+    disabled={disabled}
+    onClick={onToggle}
+  >
+    <span className="qrun-switch-track" aria-hidden="true"><span className="qrun-switch-thumb" /></span>
+    <span className="qrun-switch-label">qrun only</span>
+    <span className="qrun-switch-state">{stateLabel}</span>
+  </button>;
+}
+
 function sameQrunPolicy(left, right) {
   if (!left || !right) return false;
   return left.day_timeout_min === right.day_timeout_min
@@ -694,15 +734,28 @@ function poolQrunDisplay(poolPolicy, members) {
   return `${effectiveText}（${ruleText}）${poolPolicy && !allSynced ? " · 同步中…" : ""}`;
 }
 
-function ClusterRow({ target, status, nodes, config, canManage, open, showResource, node, group, observeOnly = false }) {
+function ClusterRow({ target, status, nodes, config, canManage, open, showResource, node, group, observeOnly = false, toggleQrunOnly }) {
   const health = resourceHealth(node ? [node] : nodes, group);
   const quarantined = Boolean(group ? node.quarantinedGroups?.includes(group) : node?.quarantinedGroups?.length);
   const poolKey = poolId(target.worker, target.pool);
-  const poolPolicy = config.poolMeta?.[poolKey]?.qrunPolicy || null;
+  const poolMeta = config.poolMeta?.[poolKey] || {};
+  const poolPolicy = poolMeta.qrunPolicy || null;
   const currentPolicy = node ? (node.qrunPolicy || poolPolicy) : poolPolicy;
   const showNodeQrun = !node || !group || node.groups[0] === group;
   const qrunSummary = observeOnly && showNodeQrun
     ? (node ? formatQrunPolicySummary(currentPolicy, node.qrunRuntime) : poolQrunDisplay(poolPolicy, nodes || []))
+    : null;
+  const members = nodes || [];
+  const enabledCount = members.filter((member) => member.qrunOnly !== false).length;
+  const poolMixed = !node && members.length > 0 && enabledCount > 0 && enabledCount < members.length;
+  const currentQrunOnly = node
+    ? node.qrunOnly !== false
+    : (members.length > 0 ? enabledCount > 0 : poolMeta.qrunOnly !== false);
+  const poolQrunOnlySyncing = !node && members.some((member) => member.qrunRuntime?.qrun_only != null && member.qrunRuntime.qrun_only !== (member.qrunOnly !== false));
+  const qrunOnlySummary = observeOnly && showNodeQrun
+    ? (node
+      ? formatQrunOnlySummary(currentQrunOnly, node.qrunRuntime)
+      : `${poolMixed ? `部分开启 (${enabledCount}/${members.length})` : currentQrunOnly ? "运行中" : "已暂停"}${poolQrunOnlySyncing ? " · 同步中…" : ""}`)
     : null;
   const policyTarget = node ? targetFor(node) : target;
   return <tr>
@@ -714,10 +767,17 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
     <td>
       <ResourceStatus health={health} configStatus={status} quarantined={quarantined} node={node} group={group} observeOnly={observeOnly} />
       {qrunSummary && <small className="subtle">qrun 超时: {qrunSummary}</small>}
+      {qrunOnlySummary && <small className="subtle" title={QRUN_ONLY_TOOLTIP}>qrun only: {qrunOnlySummary}</small>}
     </td>
     <td className="subtle mono" title={group ? "该设备组上一次查到全部配置卡的时间" : "成员中最近一次查到配置卡的时间"}>{lastSeenDateTime(health.lastSeen)}</td>
     {canManage && <td>{observeOnly
       ? <div className="cluster-actions">
+          <QrunOnlySwitch
+            checked={currentQrunOnly}
+            mixed={poolMixed}
+            disabled={Boolean(config.pending)}
+            onToggle={() => toggleQrunOnly?.(policyTarget, !currentQrunOnly)}
+          />
           <button className="button small" disabled={Boolean(config.pending)} onClick={() => open({ type: "qrun-policy", target: policyTarget, policy: currentPolicy })}>配置超时</button>
         </div>
       : <ClusterControls target={target} state={status} config={config} open={open} />}</td>}
@@ -735,7 +795,7 @@ function syncStatusBadge(workerInfo, appliedRevision, desiredRevision) {
   return { tone: "amber", label: "等待 Worker 应用" };
 }
 
-export function ClusterView({ config, nodes, clusterPools = [], clusterHistory = [], rollbackCluster, canManage, open, audit, renderResourceDetail }) {
+export function ClusterView({ config, nodes, clusterPools = [], clusterHistory = [], rollbackCluster, toggleQrunOnly, canManage, open, audit, renderResourceDetail }) {
   const [worker, setWorker] = useState("Blue");
   const [selected, setSelected] = useState(null);
   const scoped = nodes.filter((node) => node.worker === worker);
@@ -785,7 +845,7 @@ export function ClusterView({ config, nodes, clusterPools = [], clusterHistory =
         <tbody>{pools.map((pool) => {
           const members = scoped.filter((node) => node.pool === pool);
           const target = { id: poolId(worker, pool), label: `${worker} / ${pool}`, worker, pool, type: "Pool" };
-          return <ClusterPool key={pool} target={target} members={members} config={config} open={open} canManage={canManage} showResource={setSelected} />;
+          return <ClusterPool key={pool} target={target} members={members} config={config} open={open} canManage={canManage} showResource={setSelected} toggleQrunOnly={toggleQrunOnly} />;
         })}
         {!pools.length && <tr><td className="empty" colSpan={canManage ? 6 : 5}>暂无已配置资源</td></tr>}
         </tbody>
@@ -798,12 +858,18 @@ export function ClusterView({ config, nodes, clusterPools = [], clusterHistory =
       <h2>历史配置版本</h2>
       <div className="table-scroll"><table className="data-table">
         <thead><tr><th>版本</th><th>创建时间</th><th>操作账号</th><th>来源</th><th>操作</th></tr></thead>
-        <tbody>{clusterHistory.map((revision) => <tr key={revision.revision}>
-          <td className="mono">r{revision.revision}</td>
-          <td className="mono">{revision.created_at ? new Date(revision.created_at * 1000).toLocaleString("zh-CN", {timeZone: "Asia/Shanghai"}) : "—"}</td>
-          <td>{revision.created_by || "—"}</td><td>{revision.rollback_from_rev ? `回滚自 r${revision.rollback_from_rev}` : "发布"}</td>
-          <td><button className="button small" disabled={Boolean(config.pending) || revision.revision === config.desired} onClick={() => rollbackCluster?.(revision.revision)}>回滚</button></td>
-        </tr>)}
+        <tbody>{clusterHistory.map((revision) => {
+          const detail = formatClusterOperationDetail(revision.operation);
+          const sourceText = revision.rollback_from_rev
+            ? `回滚自 r${revision.rollback_from_rev}`
+            : detail ? `发布 · ${detail}` : "发布";
+          return <tr key={revision.revision}>
+            <td className="mono">r{revision.revision}</td>
+            <td className="mono">{revision.created_at ? new Date(revision.created_at * 1000).toLocaleString("zh-CN", {timeZone: "Asia/Shanghai"}) : "—"}</td>
+            <td>{revision.created_by || "—"}</td><td>{sourceText}</td>
+            <td><button className="button small" disabled={Boolean(config.pending) || revision.revision === config.desired} onClick={() => rollbackCluster?.(revision.revision)}>回滚</button></td>
+          </tr>;
+        })}
         {!clusterHistory.length && <tr><td className="empty" colSpan={5}>暂无历史配置版本</td></tr>}</tbody>
       </table></div>
     </section>}
@@ -811,9 +877,9 @@ export function ClusterView({ config, nodes, clusterPools = [], clusterHistory =
   </main>;
 }
 
-function ClusterPool({ target, members, config, canManage, open, showResource }) {
+function ClusterPool({ target, members, config, canManage, open, showResource, toggleQrunOnly }) {
   const observeOnly = Boolean(config.observeOnlyPools?.[target.id] || members.some((node) => node.observeOnly));
-  const properties = { config, canManage, open, showResource, observeOnly };
+  const properties = { config, canManage, open, showResource, observeOnly, toggleQrunOnly };
   return <>
     <ClusterRow {...properties} target={target} nodes={members} status={config.flags[target.id]} />
     {members.flatMap((node) => (node.groups.length
@@ -829,7 +895,7 @@ export function AuditList({ entries }) {
     <div className="table-scroll"><table className="data-table">
       <thead><tr><th>时间</th><th>操作账号</th><th>动作 / 对象</th><th>结果</th></tr></thead>
       <tbody>{entries.map((entry) => <tr key={entry.id}>
-        <td className="mono">{entry.time}</td><td>{entry.actor}</td><td>{entry.action} · {entry.target}</td><td>{entry.result}</td>
+        <td className="mono">{entry.time}</td><td>{entry.actor}</td><td>{entry.action} · {entry.target}{entry.detail ? <span className="subtle"> · {entry.detail}</span> : null}</td><td>{entry.result}</td>
       </tr>)}
       {!entries.length && <tr><td className="empty" colSpan={4}>暂无操作记录</td></tr>}</tbody>
     </table></div>

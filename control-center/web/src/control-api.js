@@ -65,6 +65,8 @@ function nodeFromIdentity(identity, worker, pool, deviceGroups = [], extra = {})
     visibility: extra.visibility || "public",
     qrunPolicy: extra.qrunPolicy || null,
     qrunRuntime: extra.qrunRuntime || null,
+    qrunOnly: extra.qrunOnly ?? true,
+    qrunOnlyOverride: extra.qrunOnlyOverride ?? null,
     ip: match?.[1] || display, port: Number(match?.[2] || 22),
     cards: totalCards,
     groups,
@@ -156,6 +158,8 @@ export function resourceInventories(timeline, cluster) {
         visibility: pool.visibility,
         qrunPolicy: node.qrun_policy ?? pool.qrun_policy ?? null,
         qrunRuntime: node.qrun_runtime ?? null,
+        qrunOnly: node.qrun_only ?? pool.qrun_only ?? true,
+        qrunOnlyOverride: node.qrun_only ?? null,
       }));
     }
   }
@@ -175,6 +179,7 @@ function clusterViewConfig(cluster) {
       observeOnly,
       visibility: pool.visibility || "public",
       qrunPolicy: pool.qrun_policy || null,
+      qrunOnly: pool.qrun_only ?? true,
     };
     const poolFlag = pool.draining ? "排空中" : ((!observeOnly && pool.enabled === false) || pool.paused ? "暂停" : null);
     if (poolFlag) flags[poolKey] = poolFlag;

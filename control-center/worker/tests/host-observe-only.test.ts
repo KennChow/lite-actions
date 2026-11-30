@@ -157,5 +157,125 @@ test("host heartbeat attributes mixed-user cards, protects from worker clobber, 
   expect(await r2.json()).toMatchObject({
     ok: true,
     qrun_policy: {day_timeout_min: 1, night_timeout_min: 60, night_start_hour: 22, night_end_hour: 8},
+    qrun_only: true,
   });
+});
+
+test("regular admin can toggle qrun_only on observe-only pool/node with audit log and heartbeat sync", async () => {
+  const superCookie = sessionCookie(await signIn("super", "test-super-secret"));
+  const createUserRes = await request("/admin/users", {
+    cookie: superCookie,
+    data: {username: "ops-qrun"},
+    now,
+  }, config);
+  expect(createUserRes.status).toBe(201);
+  const created = await createUserRes.json<{username: string; secret_once: string}>();
+  const adminCookie = sessionCookie(await signIn(created.username, created.secret_once));
+
+  const clusterBefore = await (await request("/admin/cluster", {cookie: adminCookie, now}, config)).json<{
+    revision: number;
+    config: Record<string, {qrun_only?: boolean; nodes: Array<{host_id: string; qrun_only?: boolean | null; qrun_runtime?: {qrun_only?: boolean | null}}>}>;
+  }>();
+  const baseRevision = clusterBefore.revision;
+  expect(clusterBefore.config.private_obs_pool.qrun_only).toBe(true);
+
+  // Non-observe-only pool rejects SET_QRUN_ONLY with 403.
+  const badRes = await request("/admin/cluster/preview", {
+    cookie: adminCookie,
+    data: {
+      base_revision: baseRevision,
+      operation: {op: "SET_QRUN_ONLY", scope: "pool", pool: "shared_pool", qrun_only: false},
+    },
+    now,
+  }, config);
+  expect(badRes.status).toBe(403);
+
+  // Pause qrun_only at node scope as regular admin.
+  const nodePauseOp = {op: "SET_QRUN_ONLY", scope: "node", pool: "private_obs_pool", host_id: host, qrun_only: false};
+  const preview1 = await (await request("/admin/cluster/preview", {
+    cookie: adminCookie,
+    data: {base_revision: baseRevision, operation: nodePauseOp},
+    now,
+  }, config)).json<ClusterPreview>();
+  const sync1 = await (await request("/admin/cluster/publish", {
+    cookie: adminCookie,
+    data: {base_revision: baseRevision, operation: nodePauseOp, preview_hash: preview1.preview_hash},
+    now,
+  }, config)).json<ClusterSync>();
+  expect(sync1.revision).toBe(baseRevision + 1);
+  expect(sync1.command_ids).toEqual([]);
+
+  // Heartbeat receives qrun_only: false and persists qrun_runtime.qrun_only = false.
+  const hbPaused = await request("/host/heartbeat", {
+    data: {
+      pool: "private_obs_pool",
+      host_id: host,
+      samples: [{ts: now + 10, cards: [{d: 0, st: "idle"}]}],
+      qrun_runtime: {effective_timeout_sec: 1800, qrun_only: false},
+    },
+    headers: {Authorization: `Bearer ${hostToken}`},
+    now: now + 10,
+  }, config);
+  expect(hbPaused.status).toBe(200);
+  expect(await hbPaused.json()).toMatchObject({ok: true, qrun_only: false});
+
+  const clusterAfterPause = await (await request("/admin/cluster", {cookie: adminCookie, now: now + 10}, config)).json<{
+    config: Record<string, {qrun_only?: boolean; nodes: Array<{host_id: string; qrun_only?: boolean | null; qrun_runtime?: {qrun_only?: boolean | null}}>}>;
+    history: Array<{revision: number; created_by: string; operation?: {op: string; pool: string; scope?: string; host_id?: string; qrun_only?: boolean}}>;
+  }>();
+  const pausedNode = clusterAfterPause.config.private_obs_pool.nodes.find(item => item.host_id === host);
+  expect(pausedNode?.qrun_only).toBe(false);
+  expect(pausedNode?.qrun_runtime?.qrun_only).toBe(false);
+  expect(clusterAfterPause.history[0]).toMatchObject({
+    revision: sync1.revision,
+    created_by: "ops-qrun",
+    operation: {op: "SET_QRUN_ONLY", pool: "private_obs_pool", scope: "node", host_id: host, qrun_only: false},
+  });
+
+  // Audit log records actor, action, target, and operation summary.
+  const audits = await (await request("/admin/audits?limit=10", {cookie: adminCookie, now: now + 10}, config)).json<{
+    records: Array<{actor_username: string; action: string; target_type: string; target_id: string; summary: {operation?: unknown}}>;
+  }>();
+  expect(audits.records[0]).toMatchObject({
+    actor_username: "ops-qrun",
+    action: "PUBLISH_CLUSTER",
+    target_type: "configuration",
+    target_id: String(sync1.revision),
+    summary: {
+      operation: {op: "SET_QRUN_ONLY", pool: "private_obs_pool", scope: "node", host_id: host, qrun_only: false},
+    },
+  });
+
+  // Pool-level resume clears node override and returns qrun_only: true on heartbeat.
+  const poolResumeOp = {op: "SET_QRUN_ONLY", scope: "pool", pool: "private_obs_pool", qrun_only: true};
+  const preview2 = await (await request("/admin/cluster/preview", {
+    cookie: adminCookie,
+    data: {base_revision: sync1.revision, operation: poolResumeOp},
+    now: now + 20,
+  }, config)).json<ClusterPreview>();
+  const sync2 = await (await request("/admin/cluster/publish", {
+    cookie: adminCookie,
+    data: {base_revision: sync1.revision, operation: poolResumeOp, preview_hash: preview2.preview_hash},
+    now: now + 20,
+  }, config)).json<ClusterSync>();
+  expect(sync2.revision).toBe(sync1.revision + 1);
+  expect(sync2.command_ids).toEqual([]);
+
+  const hbResumed = await request("/host/heartbeat", {
+    data: {
+      pool: "private_obs_pool",
+      host_id: host,
+      samples: [{ts: now + 20, cards: [{d: 0, st: "idle"}]}],
+      qrun_runtime: {effective_timeout_sec: 1800, qrun_only: true},
+    },
+    headers: {Authorization: `Bearer ${hostToken}`},
+    now: now + 20,
+  }, config);
+  expect(await hbResumed.json()).toMatchObject({ok: true, qrun_only: true});
+
+  const clusterAfterResume = await (await request("/admin/cluster", {cookie: adminCookie, now: now + 20}, config)).json<{
+    config: Record<string, {qrun_only?: boolean; nodes: Array<{host_id: string; qrun_only?: boolean | null}>}>;
+  }>();
+  expect(clusterAfterResume.config.private_obs_pool.qrun_only).toBe(true);
+  expect(clusterAfterResume.config.private_obs_pool.nodes.find(item => item.host_id === host)?.qrun_only).toBeNull();
 });

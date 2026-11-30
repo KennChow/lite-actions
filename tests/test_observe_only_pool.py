@@ -44,7 +44,19 @@ class TestObserveOnlyPool(unittest.TestCase):
     def test_observe_only_pool_is_skipped_by_scheduler_sync_and_probe(self):
         workers = {"blue": {"enabled": True}}
         pools = _observe_only_pools()
+        pools["a5-private-blue"]["qrun_only"] = True
+        pools["a5-private-blue"]["nodes"][0]["qrun_only"] = False
         config.validate_pools(pools, workers)
+
+        bad_pool = _observe_only_pools()
+        bad_pool["a5-private-blue"]["qrun_only"] = "yes"
+        with self.assertRaisesRegex(ValueError, "qrun_only"):
+            config.validate_pools(bad_pool, workers)
+
+        bad_node = _observe_only_pools()
+        bad_node["a5-private-blue"]["nodes"][0]["qrun_only"] = 0
+        with self.assertRaisesRegex(ValueError, "node qrun_only"):
+            config.validate_pools(bad_node, workers)
 
         case = {
             "pool": "a5-private-blue",

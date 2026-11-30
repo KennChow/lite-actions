@@ -43,6 +43,7 @@ export interface PoolNode {
   paused?: true;
   machine_fingerprint?: string;
   qrun_policy?: QrunPolicy;
+  qrun_only?: boolean;
   [key: string]: unknown;
 }
 export interface Pool {
@@ -53,6 +54,7 @@ export interface Pool {
   observe_only?: boolean;
   visibility?: "public" | "authenticated";
   qrun_policy?: QrunPolicy;
+  qrun_only?: boolean;
   nodes: PoolNode[];
   default_docker?: string;
   verified_multinode_allocations?: RawAllocation[][];

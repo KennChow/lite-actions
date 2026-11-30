@@ -397,7 +397,21 @@ th[aria-sort] .column-sort, th[aria-sort] .column-sort svg, .column-sort:hover {
 .cluster-table { min-width: 720px; }
 .resource-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .resource-status .tag { margin: 0; }
-.cluster-actions { display: inline-flex; gap: 7px; }
+.cluster-actions { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.qrun-switch { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 4px 10px 4px 7px; border: 1px solid var(--line-strong); border-radius: 999px; background: var(--surface-raised); color: var(--text); font-size: 12.5px; font-weight: 640; line-height: 1.2; white-space: nowrap; cursor: pointer; transition: border-color .15s, background-color .15s, color .15s; }
+.qrun-switch:hover:not(:disabled) { border-color: var(--accent); }
+.qrun-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.qrun-switch:disabled { opacity: .55; cursor: not-allowed; }
+.qrun-switch-track { position: relative; display: inline-flex; align-items: center; width: 28px; height: 16px; padding: 2px; border-radius: 999px; background: var(--line-strong); transition: background-color .15s; }
+.qrun-switch-thumb { width: 12px; height: 12px; border-radius: 50%; background: var(--surface-raised); box-shadow: 0 1px 2px #0003; transition: transform .15s; }
+.qrun-switch.is-on { border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong)); background: var(--accent-tint); color: var(--accent); }
+.qrun-switch.is-on .qrun-switch-track { background: var(--accent); }
+.qrun-switch.is-on .qrun-switch-thumb { transform: translateX(12px); }
+.qrun-switch.is-off { border-color: var(--line-strong); background: var(--heading); color: var(--muted); }
+.qrun-switch.is-mixed { border-color: color-mix(in srgb, var(--amber) 45%, var(--line-strong)); background: var(--amber-tint); color: var(--amber); }
+.qrun-switch.is-mixed .qrun-switch-track { background: var(--amber); }
+.qrun-switch.is-mixed .qrun-switch-thumb { transform: translateX(6px); }
+.qrun-switch-state { font-size: 11.5px; font-weight: 600; opacity: .88; }
 .resource-link { display: inline-flex; align-items: center; gap: 5px; background: transparent; border: 0; padding: 0; text-align: left; font-weight: 720; white-space: nowrap; }
 .resource-link:hover { color: var(--accent); }
 .resource-link svg { color: var(--accent); }

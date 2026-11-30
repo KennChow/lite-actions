@@ -1,7 +1,7 @@
 import { Moon, Sun } from "@phosphor-icons/react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import liteActionsIcon from "./assets/lite-actions-icon.png";
-import { ClusterView, PoolsView, UsersView } from "./Views.jsx";
+import { ClusterView, formatClusterOperationDetail, PoolsView, UsersView } from "./Views.jsx";
 import { ModelsView } from "./ModelsView.jsx";
 import {
   AddNodeDialog, buildClusterOperation, CancelDialog, CancellationReceipt, CaseDialog, ConfigDialog, DeleteUserDialog, ExpediteDialog,
@@ -62,6 +62,7 @@ function mapAuditRecord(record) {
     area,
     action: record.action,
     target: record.target_id,
+    detail: formatClusterOperationDetail(record.summary?.operation),
     result: record.error_msg ? `${record.result} (${record.error_msg})` : record.result,
   };
 }
@@ -482,7 +483,13 @@ export function App() {
       setConfig((previous) => ({...previous, desired: sync.revision, pending: null,
         workerStatus: {...previous.workerStatus, [target.worker]: {...previous.workerStatus?.[target.worker], desired: sync.revision}},
       }));
-      notify(extraOp?.op === "SET_QRUN_POLICY" ? `超时策略 r${sync.revision} 已发布` : `配置 r${sync.revision} 已提交，等待 Worker 应用`);
+      notify(
+        extraOp?.op === "SET_QRUN_ONLY"
+          ? `qrun only 已${extraOp.qrun_only ? "开始" : "暂停"}（r${sync.revision}）`
+          : extraOp?.op === "SET_QRUN_POLICY"
+            ? `超时策略 r${sync.revision} 已发布`
+            : `配置 r${sync.revision} 已提交，等待 Worker 应用`,
+      );
       const snapshot = await loadControlCenter(access);
       applySnapshot(snapshot);
       refreshAudits();
@@ -545,11 +552,25 @@ export function App() {
     } catch (error) { notify(error.message); }
   };
 
+  const toggleQrunOnly = (target, nextEnabled) => publishConfig(
+    target,
+    nextEnabled ? "开始 qrun only" : "暂停 qrun only",
+    null,
+    null,
+    {
+      op: "SET_QRUN_ONLY",
+      scope: target.node ? "node" : "pool",
+      pool: target.pool,
+      ...(target.node ? { host_id: target.node } : {}),
+      qrun_only: nextEnabled,
+    },
+  );
+
   const viewProps = {
     nodes, clusterPools, clusterHistory, cases, timelineCases, config, queueVersion,
     history, historyLoading, historyLoaded: Boolean(historyPage), historyHasMore: Boolean(historyPage?.hasMore),
     historyTotal: historyPage?.historyTotal ?? 0, truncatedByCapacity, purgedNotice, loadMoreHistory,
-    rollbackCluster, canManage, access, open, go, audit, live: dataMode === "live",
+    rollbackCluster, toggleQrunOnly, canManage, access, open, go, audit, live: dataMode === "live",
   };
   const item = modal?.caseId && cases.find(({ id }) => id === modal.caseId);
   const run = modal?.runKey && runs.find((candidate) => workflowKey(candidate) === modal.runKey);

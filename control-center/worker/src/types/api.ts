@@ -78,6 +78,7 @@ export interface QrunPolicy {
 export interface HostQrunRuntime {
   effective_timeout_sec: number | null;
   applied_policy: QrunPolicy | null;
+  qrun_only?: boolean | null;
   reported_at: number | null;
 }
 export interface OccupancyBlock {
@@ -215,7 +216,8 @@ export type ClusterOperation =
   | { op: "ADD_POOL" | "ADD_NODE" | "ADD_DEVICE_GROUP"; pool: string; host_id?: string; value: unknown }
   | { op: "DELETE_POOL" | "DELETE_NODE" | "DELETE_DEVICE_GROUP"; pool: string; host_id?: string; devices?: number[] }
   | { op: "SET_OCCUPANCY_POLICY"; pool: string; host_id: string; occupancy_policy?: "wait" | "preempt"; value?: unknown }
-  | { op: "SET_QRUN_POLICY"; scope: "pool" | "node"; pool: string; host_id?: string; qrun_policy?: QrunPolicy; value?: unknown };
+  | { op: "SET_QRUN_POLICY"; scope: "pool" | "node"; pool: string; host_id?: string; qrun_policy?: QrunPolicy; value?: unknown }
+  | { op: "SET_QRUN_ONLY"; scope: "pool" | "node"; pool: string; host_id?: string; qrun_only?: boolean; clear_node_overrides?: boolean; value?: unknown };
 export interface ClusterPreview {
   base_revision: number;
   preview_hash: string;
