@@ -1,7 +1,9 @@
 import {logicalModel} from "../modelMap";
 import {type Context, HttpError} from "../router";
 import type {SqlStatement, SqlStore} from "../storage/sqlStore";
-import type {WorkerId} from "../types/api";
+import type {DeviceCardOccupant, DeviceCardState, OccupancyOccupant, WorkerId} from "../types/api";
+import {validateQrunPolicy} from "./cluster";
+import type {Pools} from "./deviceState";
 import {taskIdentity} from "../utils/taskIdentity";
 import {
   array, CASE_ID, CASE_KINDS, devices, hostId, integer, invalid, isTestWorkerId, member, nullableInt, nullableString,
@@ -418,7 +420,22 @@ function queueUpsert(db: SqlStore, pages: QueueWrite[]): Statement {
   `).bind(JSON.stringify(pages));
 }
 
-async function eventWrites(context: Context, reporter: Reporter, event: Input): Promise<Statement[]> {
+async function loadLatestPools(db: SqlStore): Promise<Pools> {
+  const row = await db.prepare("SELECT config_json FROM pools_configs ORDER BY revision DESC LIMIT 1")
+    .first<{config_json: string}>();
+  if (!row?.config_json) return {};
+  try {
+    return JSON.parse(row.config_json) as Pools;
+  } catch {
+    return {};
+  }
+}
+
+function observeOnlyPoolSet(pools: Pools): Set<string> {
+  return new Set(Object.entries(pools).filter(([, pool]) => pool.observe_only).map(([name]) => name));
+}
+
+async function eventWrites(context: Context, reporter: Reporter, event: Input, observeOnlyPools: Set<string>): Promise<Statement[]> {
   const db = context.env.DB;
   const worker = reporter.zone;
   const ts = event.t === "IP" ? context.now : integer(event.ts, "ts");
@@ -428,6 +445,7 @@ async function eventWrites(context: Context, reporter: Reporter, event: Input): 
     case "IP": {
       if (reporter.isTest) throw new HttpError(403, "TEST_WORKER_FORBIDDEN");
       const group = device(context, event);
+      if (observeOnlyPools.has(group.pool_name)) return [];
       // Only sequenced events update history. A recovery snapshot can contain
       // a newer reading than events that are still waiting in the outbox.
       return [deviceUpsert(db, [group]), ...occupancyWrite(db, group)];
@@ -625,7 +643,9 @@ export async function ingestEvents(context: Context, input: Input) {
         }
       }
     }
-    const writes = (await Promise.all(fresh.map(event => eventWrites(context, reporter, event)))).flat();
+    const needsPools = fresh.some(event => event.t === "IP");
+    const observeOnlyPools = needsPools ? observeOnlyPoolSet(await loadLatestPools(db)) : new Set<string>();
+    const writes = (await Promise.all(fresh.map(event => eventWrites(context, reporter, event, observeOnlyPools)))).flat();
     if (writes.length > 46) invalid("too many event mutations in packet");
     await guardedBatch(db, [
       guard(context, instance, Number(fresh[0].s), previous, reporter),
@@ -716,6 +736,9 @@ export async function ingestSnapshot(context: Context, input: Input) {
     ...priorActive.results,
     ...tasks.map(item => ({provider: item.provider, repo: item.repo, run_id: item.run_id, attempt: item.attempt, is_test: item.is_test})),
   ];
+  const observeOnlyPools = reporter.isTest ? new Set<string>() : observeOnlyPoolSet(await loadLatestPools(db));
+  const filteredGroups = groups.filter(group => !observeOnlyPools.has(group.pool_name));
+  const observeOnlyList = JSON.stringify([...observeOnlyPools]);
   await guardedBatch(db, [
     guard(context, instance, -1, previous, reporter),
     ...finish(context, reporter, "task_uid NOT IN (SELECT value FROM json_each(?))", [identities],
@@ -728,11 +751,12 @@ export async function ingestSnapshot(context: Context, input: Input) {
     ...refreshWorkflowRuns(db, affectedWorkflows, context.now),
     ...(reporter.isTest ? [] : [
       db.prepare(`DELETE FROM device_group_states WHERE worker_id=?
+        AND pool_name NOT IN (SELECT value FROM json_each(?))
         AND json_array(pool_name,host_id,devices_json) NOT IN (
           SELECT json_array(json_extract(value,'$.pool_name'),json_extract(value,'$.host_id'),json_extract(value,'$.devices_json'))
           FROM json_each(?)
-        )`).bind(reporter.zone, JSON.stringify(groups)),
-      deviceUpsert(db, groups, previous.last_snapshot_id == null),
+        )`).bind(reporter.zone, observeOnlyList, JSON.stringify(filteredGroups)),
+      ...(filteredGroups.length ? [deviceUpsert(db, filteredGroups, previous.last_snapshot_id == null)] : []),
       db.prepare("UPDATE workers SET need_snapshot=0,updated_at=? WHERE worker_id=?").bind(context.now, reporter.zone),
     ]),
     advance(context, instance, seq, sid, reporter),
@@ -864,4 +888,172 @@ export async function reconcileStoppedTestWorker(
     terminationReason,
     bumpUpdatedAt,
   });
+}
+
+function parseCardOccupant(raw: unknown): DeviceCardOccupant | null {
+  const item = object(raw, "occupant");
+  const username = nullableString(item.u ?? item.username ?? null, "username", 64);
+  const container_name = nullableString(item.c ?? item.container_name ?? null, "container_name", 128);
+  const process_name = nullableString(item.p ?? item.process_name ?? null, "process_name", 64);
+  const memory_mb = nullableInt(item.m ?? item.memory_mb ?? null, "memory_mb", 0);
+  if (!username && !container_name && !process_name) return null;
+  return {
+    username,
+    container_name,
+    ...(process_name ? {process_name} : {}),
+    ...(memory_mb != null ? {memory_mb} : {}),
+  };
+}
+
+function parseHostSample(context: Context, raw: unknown) {
+  const sample = object(raw, "sample");
+  const ts = Math.min(integer(sample.ts, "sample ts", 1), context.now);
+  const cardsRaw = array(sample.cards, "cards", 32);
+  const byCard = new Map<number, DeviceCardState>();
+  for (const item of cardsRaw) {
+    const entry = object(item, "card");
+    const device_id = integer(entry.d ?? entry.device_id, "device_id", 0, 255);
+    const state = member(entry.st ?? entry.state, "card state", ["idle", "busy"] as const);
+    const occRaw = entry.occupants == null ? [] : array(entry.occupants, "card occupants", 32);
+    const seen = new Map<string, DeviceCardOccupant>();
+    for (const rawOcc of occRaw) {
+      const occ = parseCardOccupant(rawOcc);
+      if (!occ) continue;
+      const key = `${occ.username ?? ""}\0${occ.container_name ?? ""}\0${occ.process_name ?? ""}`;
+      const existing = seen.get(key);
+      if (!existing) {
+        seen.set(key, occ);
+      } else if (occ.memory_mb != null) {
+        existing.memory_mb = (existing.memory_mb ?? 0) + occ.memory_mb;
+      }
+    }
+    byCard.set(device_id, {device_id, state, occupants: [...seen.values()]});
+  }
+  return {ts, byCard};
+}
+
+function aggregateGroupOccupants(cardStates: DeviceCardState[]): OccupancyOccupant[] {
+  const byOwner = new Map<string, {username: string | null; container_name: string | null; cards: Set<number>}>();
+  for (const card of cardStates) {
+    if (card.state !== "busy") continue;
+    for (const occ of card.occupants) {
+      const username = occ.username ?? null;
+      const container_name = occ.container_name ?? null;
+      if (!username && !container_name) continue;
+      const key = `${username ?? ""}\0${container_name ?? ""}`;
+      let entry = byOwner.get(key);
+      if (!entry) {
+        entry = {username, container_name, cards: new Set<number>()};
+        byOwner.set(key, entry);
+      }
+      entry.cards.add(card.device_id);
+    }
+  }
+  return [...byOwner.values()]
+    .map(entry => ({
+      username: entry.username,
+      container_name: entry.container_name,
+      cards: [...entry.cards].sort((a, b) => a - b),
+    }))
+    .sort((left, right) =>
+      right.cards.length - left.cards.length
+      || (left.username ?? "").localeCompare(right.username ?? "")
+      || (left.container_name ?? "").localeCompare(right.container_name ?? ""));
+}
+
+/** Ingest periodic host-pushed NPU occupancy and qrun-next runtime telemetry for observe-only pools. */
+export async function ingestHostHeartbeat(context: Context, input: Input) {
+  const poolName = string(input.pool, "pool", 64, POOL);
+  if (!poolName) invalid("pool");
+  const nodeHostId = hostId(input.host_id);
+  const db = context.env.DB;
+  const pools = await loadLatestPools(db);
+  const poolObj = Object.hasOwn(pools, poolName) ? pools[poolName] : undefined;
+  if (!poolObj) throw new HttpError(404, "POOL_NOT_FOUND");
+  if (!poolObj.observe_only) throw new HttpError(403, "OBSERVE_ONLY_REQUIRED");
+  const node = poolObj.nodes.find(item => item.host_id === nodeHostId);
+  if (!node) throw new HttpError(404, "NODE_NOT_FOUND");
+
+  const rawSamples = input.samples !== undefined
+    ? array(input.samples, "samples", 12)
+    : [{ts: input.ts, cards: input.cards}];
+  if (!rawSamples.length) invalid("samples");
+  const samples = rawSamples.map(item => parseHostSample(context, item)).sort((a, b) => a.ts - b.ts);
+  const groups = (node.allocation_groups ?? []).map(group => [...group.devices].sort((a, b) => a - b));
+
+  const statements: Statement[] = [];
+  let latestSnapshot: Array<{
+    devicesJson: string;
+    state: "idle" | "busy";
+    occupantsJson: string | null;
+    cardsJson: string;
+    ts: number;
+  }> = [];
+
+  for (const sample of samples) {
+    const currentRows: typeof latestSnapshot = [];
+    for (const ids of groups) {
+      const cardStates: DeviceCardState[] = ids.map(id => sample.byCard.get(id) ?? {device_id: id, state: "idle", occupants: []});
+      const state: "idle" | "busy" = cardStates.some(card => card.state === "busy") ? "busy" : "idle";
+      const occupants = state === "busy" ? aggregateGroupOccupants(cardStates) : [];
+      const occupantsJson = occupants.length ? JSON.stringify(occupants) : null;
+      const cardsJson = JSON.stringify(cardStates);
+      const devicesJson = JSON.stringify(ids);
+      statements.push(db.prepare(`
+        INSERT INTO device_occupancy_readings(worker_id,pool_name,host_id,devices_json,observed_at,state,occupants_json)
+        VALUES (?,?,?,?,?,?,?)
+        ON CONFLICT(worker_id,pool_name,host_id,devices_json) DO UPDATE SET
+          observed_at=excluded.observed_at,state=excluded.state,occupants_json=excluded.occupants_json
+        WHERE excluded.observed_at>device_occupancy_readings.observed_at
+      `).bind(poolObj.owner, poolName, nodeHostId, devicesJson, sample.ts, state, occupantsJson));
+      currentRows.push({devicesJson, state, occupantsJson, cardsJson, ts: sample.ts});
+    }
+    latestSnapshot = currentRows;
+  }
+
+  for (const row of latestSnapshot) {
+    statements.push(db.prepare(`
+      INSERT INTO device_group_states(
+        worker_id,pool_name,host_id,devices_json,occupancy_state,probe_at,
+        visibility_state,consecutive_failures,last_online_at,occupants_json,cards_json,updated_at
+      ) VALUES (?,?,?,?,?,?,'online',0,?,?,?,?)
+      ON CONFLICT(worker_id,pool_name,host_id,devices_json) DO UPDATE SET
+        occupancy_state=CASE WHEN excluded.probe_at>=COALESCE(device_group_states.probe_at,-1)
+          THEN excluded.occupancy_state ELSE device_group_states.occupancy_state END,
+        probe_at=CASE WHEN excluded.probe_at>=COALESCE(device_group_states.probe_at,-1)
+          THEN excluded.probe_at ELSE device_group_states.probe_at END,
+        occupants_json=CASE WHEN excluded.probe_at>=COALESCE(device_group_states.probe_at,-1)
+          THEN excluded.occupants_json ELSE device_group_states.occupants_json END,
+        cards_json=CASE WHEN excluded.probe_at>=COALESCE(device_group_states.probe_at,-1)
+          THEN excluded.cards_json ELSE device_group_states.cards_json END,
+        visibility_state='online',
+        consecutive_failures=0,
+        last_online_at=MAX(COALESCE(device_group_states.last_online_at,0),excluded.last_online_at),
+        updated_at=excluded.updated_at
+    `).bind(
+      poolObj.owner, poolName, nodeHostId, row.devicesJson, row.state, row.ts,
+      row.ts, row.occupantsJson, row.cardsJson, context.now,
+    ));
+  }
+
+  if (input.qrun_runtime != null) {
+    const runtime = object(input.qrun_runtime, "qrun_runtime");
+    const effectiveSec = nullableInt(runtime.effective_timeout_sec ?? null, "effective_timeout_sec", 1);
+    const appliedPolicy = runtime.applied_policy == null ? null : validateQrunPolicy(runtime.applied_policy);
+    statements.push(db.prepare(`
+      INSERT INTO host_runtime_states(pool_name,host_id,qrun_effective_timeout_sec,qrun_policy_json,reported_at)
+      VALUES (?,?,?,?,?)
+      ON CONFLICT(pool_name,host_id) DO UPDATE SET
+        qrun_effective_timeout_sec=excluded.qrun_effective_timeout_sec,
+        qrun_policy_json=excluded.qrun_policy_json,
+        reported_at=excluded.reported_at
+    `).bind(poolName, nodeHostId, effectiveSec, appliedPolicy ? JSON.stringify(appliedPolicy) : null, context.now));
+  }
+
+  if (statements.length) await db.batch(statements);
+  return {
+    ok: true,
+    server_time: context.now,
+    qrun_policy: node.qrun_policy ?? poolObj.qrun_policy ?? null,
+  };
 }

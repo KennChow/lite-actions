@@ -1,7 +1,7 @@
 import { ArrowRight, ArrowSquareOut, ArrowUp, Check, Copy, Pause, ShieldCheck, StopCircle, Warning } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { allocationEntries, clock, dateFormatter, dateTimeSecondFormatter, displayNodeHost, flagFor, impactOf, plannedTime, runs, workflowKey } from "./formal-data.js";
-import { Details, DialogActions, DialogClose, ResourceStatus, Status, Tag } from "./Views.jsx";
+import { Details, DialogActions, DialogClose, formatOccupantsTooltip, formatQrunPolicySummary, ResourceStatus, Status, Tag } from "./Views.jsx";
 import { lastSeenDateTime, resourceHealth } from "./resource-health.js";
 import { clusterPreview, getTaskDetail } from "./control-api.js";
 import { commandStatusLabel, commandStatusTone } from "./command-status.js";
@@ -393,6 +393,7 @@ export function ResourceDetail({ id, target, blockStart, cases, nodes, config, c
   const impact = impactOf(target, cases, nodes);
   const node = impact.affectedNodes.find((item) => item.id === target.nodeId || item.id === target.node);
   const state = node ? flagFor(config, node, target.group) : config.flags[target.id];
+  const observeOnly = Boolean(node?.observeOnly || config.observeOnlyPools?.[`${target.worker}/${target.pool}`]);
   const health = resourceHealth(impact.affectedNodes, target.group);
   const quarantined = Boolean(target.group ? node?.quarantinedGroups?.includes(target.group) : node?.quarantinedGroups?.length);
   const intervals = impact.affectedNodes.flatMap((member) =>
@@ -401,7 +402,12 @@ export function ResourceDetail({ id, target, blockStart, cases, nodes, config, c
         .filter((block) => blockStart == null || block.started_at === blockStart)
         .map((block) => ({ member, group, block }))))
     .sort((left, right) => right.block.started_at - left.block.started_at);
-  const status = <ResourceStatus health={health} configStatus={state} quarantined={quarantined} node={node} group={target.group} />;
+  const cardRows = impact.affectedNodes.flatMap((member) =>
+    (target.group ? [target.group] : member.groups).flatMap((group) =>
+      (member.cardDetails?.[group] || []).map((card) => ({ member, group, card }))))
+    .sort((left, right) => left.member.displayHost.localeCompare(right.member.displayHost) || left.card.device_id - right.card.device_id);
+  const showHostCol = impact.affectedNodes.length > 1;
+  const status = <ResourceStatus health={health} configStatus={state} quarantined={quarantined} node={node} group={target.group} observeOnly={observeOnly} />;
   const action = id === "timeline-detail"
     ? <button className="button" onClick={() => go("cluster")}>查看集群管理 <ArrowRight size={16} /></button>
     : null;
@@ -410,6 +416,10 @@ export function ResourceDetail({ id, target, blockStart, cases, nodes, config, c
     <TaskDetailColumn title="配置">
       <Details entries={[
         ["节点地址", node && <code>{displayNodeHost(node)}</code>], ["设备 ID", target.group ?? node?.groups.join("、")],
+        ...(observeOnly ? [["调度模式", "仅观测（不接受 Lite Actions 调度）"]] : []),
+        ...(node?.observeOnly && (node.qrunRuntime || node.qrunPolicy)
+          ? [["qrun-next 超时", formatQrunPolicySummary(node.qrunPolicy, node.qrunRuntime)]]
+          : []),
         ["容器绑定", node?.binding], ["当前 / 期望版本", `r${config.applied[target.worker] ?? "—"} / r${config.desired}`],
         ["最近在线时间", lastSeenDateTime(health.lastSeen)],
       ]} />
@@ -418,19 +428,44 @@ export function ResourceDetail({ id, target, blockStart, cases, nodes, config, c
     <section className="inline-occupancy" aria-labelledby={`${id}-occupancy`}>
       <h3 id={`${id}-occupancy`}>外部占用（北京时间）</h3>
       <div className="table-scroll"><table className="data-table">
-        <thead><tr>{!target.group && <th scope="col">设备组</th>}<th scope="col">开始时间</th>
+        <thead><tr>{!target.group && <th scope="col">设备组</th>}<th scope="col">占用用户 / 容器</th><th scope="col">开始时间</th>
           <th scope="col">结束时间</th><th scope="col">最后确认占用</th></tr></thead>
         <tbody>
           {intervals.map(({ member, group, block }) => <tr key={`${member.id}/${group}/${block.started_at}`}>
             {!target.group && <th scope="row">{displayNodeHost(member)} · {group}</th>}
+            <td className="mono">{formatOccupantsTooltip(block.occupants) || "—"}</td>
             <td className="mono">{formatUnixTime(block.started_at)}</td>
-            <td className="mono">{formatUnixTime(block.ended_at)}</td>
+            <td className="mono">{block.ended_at ? formatUnixTime(block.ended_at) : "占用中"}</td>
             <td className="mono">{formatUnixTime(block.last_busy_at)}</td>
           </tr>)}
-          {!intervals.length && <tr><td className="empty" colSpan={target.group ? 3 : 4}>暂无外部占用记录</td></tr>}
+          {!intervals.length && <tr><td className="empty" colSpan={target.group ? 4 : 5}>暂无外部占用记录</td></tr>}
         </tbody>
       </table></div>
     </section>
+    {cardRows.length > 0 && <section className="inline-occupancy inline-cards" aria-labelledby={`${id}-cards`}>
+      <h3 id={`${id}-cards`}>实时各卡占用</h3>
+      <div className="table-scroll"><table className="data-table">
+        <thead><tr>{showHostCol && <th scope="col">节点</th>}<th scope="col">卡号</th><th scope="col">状态</th>
+          <th scope="col">占用用户</th><th scope="col">容器</th><th scope="col">进程 / 显存</th></tr></thead>
+        <tbody>
+          {cardRows.map(({ member, card }) => {
+            const users = [...new Set(card.occupants.map((occ) => occ.username).filter(Boolean))];
+            const containers = [...new Set(card.occupants.map((occ) => occ.container_name).filter(Boolean))];
+            const procs = card.occupants
+              .map((occ) => occ.process_name ? `${occ.process_name}${occ.memory_mb != null ? ` (${occ.memory_mb} MB)` : ""}` : null)
+              .filter(Boolean);
+            return <tr key={`${member.id}/card/${card.device_id}`}>
+              {showHostCol && <td className="mono">{displayNodeHost(member)}</td>}
+              <th scope="row" className="mono">NPU {card.device_id}</th>
+              <td><Tag tone={card.state === "busy" ? "amber" : "teal"}>{card.state === "busy" ? "占用中" : "空闲"}</Tag></td>
+              <td className="mono">{users.length ? users.join("、") : "—"}</td>
+              <td className="mono">{containers.length ? containers.join("、") : "—"}</td>
+              <td className="mono">{procs.length ? procs.join("、") : "—"}</td>
+            </tr>;
+          })}
+        </tbody>
+      </table></div>
+    </section>}
   </InlineDetail>;
 }
 
@@ -539,6 +574,66 @@ export function ResetUserKeyDialog({ account, close, confirm }) {
   return <Dialog title="重置管理员密钥" subtitle={account.name} close={close}>
     <div className="dialog-body"><div className="callout warning"><Warning size={20} /><p>旧密钥和旧会话会立即失效。新密钥只在确认后显示一次。</p></div></div>
     <DialogActions close={close}><button className="button danger" onClick={confirm}>确认重置</button></DialogActions>
+  </Dialog>;
+}
+
+export function QrunPolicyDialog({ target, currentPolicy, close, save }) {
+  const [dayTimeoutMin, setDayTimeoutMin] = useState(String(currentPolicy?.day_timeout_min ?? 30));
+  const [nightTimeoutMin, setNightTimeoutMin] = useState(String(currentPolicy?.night_timeout_min ?? 120));
+  const [nightStartHour, setNightStartHour] = useState(String(currentPolicy?.night_start_hour ?? 22));
+  const [nightEndHour, setNightEndHour] = useState(String(currentPolicy?.night_end_hour ?? 8));
+  const [error, setError] = useState("");
+
+  const parseIntField = (raw, label, min, max) => {
+    const text = String(raw).trim();
+    if (!/^-?\d+$/.test(text)) return { error: `${label} 必须为 ${min}–${max} 的整数。` };
+    const value = Number(text);
+    if (!Number.isInteger(value) || value < min || value > max) {
+      return { error: `${label} 必须在 ${min}–${max} 之间。` };
+    }
+    return { value };
+  };
+
+  return <Dialog title="配置 qrun-next 超时策略" subtitle={`${target.worker} / ${target.pool}${target.node ? ` · ${target.label}` : "（Pool 默认策略）"}`} close={close}>
+    <form onSubmit={(event) => {
+      event.preventDefault();
+      const day = parseIntField(dayTimeoutMin, "白天超时（分钟）", 1, 1440);
+      if (day.error) return setError(day.error);
+      const night = parseIntField(nightTimeoutMin, "夜间超时（分钟）", 1, 1440);
+      if (night.error) return setError(night.error);
+      const start = parseIntField(nightStartHour, "夜间开始整点", 0, 23);
+      if (start.error) return setError(start.error);
+      const end = parseIntField(nightEndHour, "夜间结束整点", 0, 23);
+      if (end.error) return setError(end.error);
+      save(target, {
+        day_timeout_min: day.value,
+        night_timeout_min: night.value,
+        night_start_hour: start.value,
+        night_end_hour: end.value,
+      });
+    }}>
+      <div className="form-fields form-grid">
+        <label>白天超时（分钟）
+          <input type="number" min={1} max={1440} step={1} required value={dayTimeoutMin}
+            onChange={(event) => { setDayTimeoutMin(event.target.value); setError(""); }} />
+        </label>
+        <label>夜间超时（分钟）
+          <input type="number" min={1} max={1440} step={1} required value={nightTimeoutMin}
+            onChange={(event) => { setNightTimeoutMin(event.target.value); setError(""); }} />
+        </label>
+        <label>夜间开始整点（0–23）
+          <input type="number" min={0} max={23} step={1} required value={nightStartHour}
+            onChange={(event) => { setNightStartHour(event.target.value); setError(""); }} />
+        </label>
+        <label>夜间结束整点（0–23）
+          <input type="number" min={0} max={23} step={1} required value={nightEndHour}
+            onChange={(event) => { setNightEndHour(event.target.value); setError(""); }} />
+        </label>
+        <p className="subtle span-two">按北京时间（Asia/Shanghai）整点自动切换；若开始与结束整点相同，则全天使用白天超时。主机采集器将自动热更新至 qrun-next。</p>
+        {error && <p role="alert" className="form-error span-two">{error}</p>}
+      </div>
+      <DialogActions close={close}><button className="button primary" type="submit">保存策略</button></DialogActions>
+    </form>
   </Dialog>;
 }
 

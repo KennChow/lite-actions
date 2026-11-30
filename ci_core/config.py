@@ -73,6 +73,32 @@ def load(root, worker):
     return workers, pools
 
 
+def _validate_qrun_policy(policy, context):
+    if not isinstance(policy, dict) or set(policy) - {
+        "day_timeout_min",
+        "night_timeout_min",
+        "night_start_hour",
+        "night_end_hour",
+    }:
+        raise ValueError(f"invalid {context} qrun_policy")
+    required = {
+        "day_timeout_min",
+        "night_timeout_min",
+        "night_start_hour",
+        "night_end_hour",
+    }
+    if set(policy) != required:
+        raise ValueError(f"incomplete {context} qrun_policy")
+    for key in ("day_timeout_min", "night_timeout_min"):
+        val = policy[key]
+        if type(val) is not int or not 1 <= val <= 1440:
+            raise ValueError(f"invalid {context} qrun_policy {key}")
+    for key in ("night_start_hour", "night_end_hour"):
+        val = policy[key]
+        if type(val) is not int or not 0 <= val <= 23:
+            raise ValueError(f"invalid {context} qrun_policy {key}")
+
+
 def validate_pools(pools, workers):
     if not isinstance(pools, dict) or len(pools) > 32:
         raise ValueError("invalid Pools document")
@@ -86,6 +112,17 @@ def validate_pools(pools, workers):
             raise ValueError("invalid pool default_docker")
         if "paused" in pool and pool["paused"] is not True:
             raise ValueError("paused must be true when specified")
+        if "observe_only" in pool and type(pool["observe_only"]) is not bool:
+            raise ValueError("observe_only must be a boolean")
+        if pool.get("observe_only") and pool.get("enabled") is not False:
+            raise ValueError("observe_only pool must have enabled=false")
+        if "visibility" in pool and pool["visibility"] not in {
+            "public",
+            "authenticated",
+        }:
+            raise ValueError("invalid pool visibility")
+        if "qrun_policy" in pool:
+            _validate_qrun_policy(pool["qrun_policy"], "pool")
         if pool.get("owner") not in workers:
             raise ValueError("unknown pool owner")
         reclaim = pool.get("force_reclaim", False)
@@ -94,6 +131,8 @@ def validate_pools(pools, workers):
         for node in pool["nodes"]:
             if "paused" in node and node["paused"] is not True:
                 raise ValueError("paused must be true when specified")
+            if "qrun_policy" in node:
+                _validate_qrun_policy(node["qrun_policy"], "node")
             for group in node.get("allocation_groups", []):
                 if "paused" in group and group["paused"] is not True:
                     raise ValueError("paused must be true when specified")

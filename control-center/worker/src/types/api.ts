@@ -53,11 +53,39 @@ export interface SolidBlock {
   is_primary_row: boolean;
   total_cards: number;
 }
+export interface OccupancyOccupant {
+  username: string | null;
+  container_name: string | null;
+  cards?: number[];
+}
+export interface DeviceCardOccupant {
+  username: string | null;
+  container_name: string | null;
+  process_name?: string | null;
+  memory_mb?: number | null;
+}
+export interface DeviceCardState {
+  device_id: number;
+  state: "idle" | "busy";
+  occupants: DeviceCardOccupant[];
+}
+export interface QrunPolicy {
+  day_timeout_min: number;
+  night_timeout_min: number;
+  night_start_hour: number;
+  night_end_hour: number;
+}
+export interface HostQrunRuntime {
+  effective_timeout_sec: number | null;
+  applied_policy: QrunPolicy | null;
+  reported_at: number | null;
+}
 export interface OccupancyBlock {
   started_at: number;
   last_busy_at: number;
   ended_at: number | null;
   close_reason: "idle" | "unobserved" | null;
+  occupants?: OccupancyOccupant[];
 }
 export interface DeviceGroup {
   devices: number[];
@@ -72,6 +100,8 @@ export interface DeviceGroup {
   solid_blocks: SolidBlock[];
   dashed_blocks: Projection[];
   occupancy_blocks?: OccupancyBlock[];
+  occupants?: OccupancyOccupant[];
+  cards?: DeviceCardState[];
 }
 export interface WorkerStatus {
   worker_id: WorkerId;
@@ -98,6 +128,8 @@ export interface Timeline {
       enabled: boolean;
       paused: boolean;
       draining: boolean;
+      observe_only?: boolean;
+      visibility?: "public" | "authenticated";
       health: DeviceHealth;
       nodes: (NodeIdentity & {draining: boolean; health: DeviceHealth; device_groups: DeviceGroup[]})[];
     }[];
@@ -182,7 +214,8 @@ export type ClusterOperation =
   | { op: "PAUSE" | "RESUME" | "DRAIN"; scope: ClusterScope; pool: string; host_id?: string; devices?: number[] }
   | { op: "ADD_POOL" | "ADD_NODE" | "ADD_DEVICE_GROUP"; pool: string; host_id?: string; value: unknown }
   | { op: "DELETE_POOL" | "DELETE_NODE" | "DELETE_DEVICE_GROUP"; pool: string; host_id?: string; devices?: number[] }
-  | { op: "SET_OCCUPANCY_POLICY"; pool: string; host_id: string; occupancy_policy?: "wait" | "preempt"; value?: unknown };
+  | { op: "SET_OCCUPANCY_POLICY"; pool: string; host_id: string; occupancy_policy?: "wait" | "preempt"; value?: unknown }
+  | { op: "SET_QRUN_POLICY"; scope: "pool" | "node"; pool: string; host_id?: string; qrun_policy?: QrunPolicy; value?: unknown };
 export interface ClusterPreview {
   base_revision: number;
   preview_hash: string;

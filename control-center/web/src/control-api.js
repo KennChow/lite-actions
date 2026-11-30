@@ -49,7 +49,7 @@ const resultLabel = (value) => ({ QUEUED: "排队中", RUNNING: "运行中", PAS
 const rangeLabel = deviceRangeLabel;
 const platformLabel = (provider) => provider === "gitcode" ? "GitCode" : "GitHub";
 
-function nodeFromIdentity(identity, worker, pool, deviceGroups = []) {
+function nodeFromIdentity(identity, worker, pool, deviceGroups = [], extra = {}) {
   const display = identity.host_id || identity.display_host_id || "未知节点";
   const match = display.match(/^(.*):(\d+)$/);
   const groups = deviceGroups.map((group) => rangeLabel(group.devices)).filter(Boolean);
@@ -61,17 +61,23 @@ function nodeFromIdentity(identity, worker, pool, deviceGroups = []) {
     hostId: identity.host_id || null,
     displayHost: display,
     worker: workerLabel(worker), pool,
+    observeOnly: Boolean(extra.observeOnly),
+    visibility: extra.visibility || "public",
+    qrunPolicy: extra.qrunPolicy || null,
+    qrunRuntime: extra.qrunRuntime || null,
     ip: match?.[1] || display, port: Number(match?.[2] || 22),
     cards: totalCards,
     groups,
     groupDeviceIds,
     groupCards,
-    binding: "control-center",
+    binding: extra.observeOnly ? "host-collector" : "control-center",
     quarantinedGroups: deviceGroups.filter((group) => group.quarantined).map((group) => rangeLabel(group.devices)).filter(Boolean),
     unknown: deviceGroups.filter((group) => (group.state || group.occupancy_state) === "UNKNOWN_BUSY").map((group) => rangeLabel(group.devices)).filter(Boolean),
     leased: deviceGroups.filter((group) => (group.state || group.occupancy_state) === "LEASED").map((group) => rangeLabel(group.devices)).filter(Boolean),
     confirmedIdle: deviceGroups.filter((group) => (group.state || group.occupancy_state) === "CONFIRMED_IDLE").map((group) => rangeLabel(group.devices)).filter(Boolean),
     occupancyBlocks: Object.fromEntries(deviceGroups.map((group) => [rangeLabel(group.devices), group.occupancy_blocks || []])),
+    occupantsByGroup: Object.fromEntries(deviceGroups.map((group) => [rangeLabel(group.devices), group.occupants || []])),
+    cardDetails: Object.fromEntries(deviceGroups.map((group) => [rangeLabel(group.devices), group.cards || []])),
     health: identity.health || null,
     probes: Object.fromEntries(deviceGroups.map((group) => [rangeLabel(group.devices), {
       lastSeen: group.health?.last_online_at ? new Date(group.health.last_online_at * 1000).toLocaleTimeString("zh-CN", {timeZone: "Asia/Shanghai", hour12: false}) : null,
@@ -114,10 +120,17 @@ export function resourceInventories(timeline, cluster) {
   for (const worker of timeline?.workers || []) {
     for (const pool of worker.pools || []) {
       for (const node of pool.nodes || []) {
-        const entry = nodeFromIdentity(node, worker.worker_id, pool.pool_name, node.device_groups || []);
+        const entry = nodeFromIdentity(node, worker.worker_id, pool.pool_name, node.device_groups || [], {
+          observeOnly: pool.observe_only,
+          visibility: pool.visibility,
+        });
         appliedByNode.set(nodeKey(worker.worker_id, pool.pool_name, node), {
           id: entry.id,
-          groups: new Map((node.device_groups || []).map((group) => [groupKey(group), group.occupancy_blocks])),
+          groups: new Map((node.device_groups || []).map((group) => [groupKey(group), {
+            occupancy_blocks: group.occupancy_blocks,
+            occupants: group.occupants,
+            cards: group.cards,
+          }])),
         });
         nodes.push(entry);
       }
@@ -129,10 +142,21 @@ export function resourceInventories(timeline, cluster) {
       // The authenticated cluster response supplies host_id, while the timeline uses node_ref for task allocations.
       const applied = appliedByNode.get(nodeKey(pool.owner, poolName, node));
       const node_ref = node.node_ref || applied?.id;
-      const groups = (node.allocation_groups || []).map((group) => ({
-        ...group, occupancy_blocks: group.occupancy_blocks ?? applied?.groups.get(groupKey(group)),
+      const groups = (node.allocation_groups || []).map((group) => {
+        const fallback = applied?.groups.get(groupKey(group));
+        return {
+          ...group,
+          occupancy_blocks: group.occupancy_blocks ?? fallback?.occupancy_blocks,
+          occupants: group.occupants ?? fallback?.occupants,
+          cards: group.cards ?? fallback?.cards,
+        };
+      });
+      clusterNodes.push(nodeFromIdentity({...node, node_ref}, pool.owner, poolName, groups, {
+        observeOnly: pool.observe_only,
+        visibility: pool.visibility,
+        qrunPolicy: node.qrun_policy ?? pool.qrun_policy ?? null,
+        qrunRuntime: node.qrun_runtime ?? null,
       }));
-      clusterNodes.push(nodeFromIdentity({...node, node_ref}, pool.owner, poolName, groups));
     }
   }
   return {nodes, clusterNodes, nodesByRef: new Map(nodes.map((node) => [node.id, node]))};
@@ -140,10 +164,19 @@ export function resourceInventories(timeline, cluster) {
 
 function clusterViewConfig(cluster) {
   const flags = {};
+  const observeOnlyPools = {};
+  const poolMeta = {};
   for (const [poolName, pool] of Object.entries(cluster?.config || {})) {
     const worker = workerLabel(pool.owner);
     const poolKey = `${worker}/${poolName}`;
-    const poolFlag = pool.draining ? "排空中" : (pool.enabled === false || pool.paused ? "暂停" : null);
+    const observeOnly = Boolean(pool.observe_only);
+    if (observeOnly) observeOnlyPools[poolKey] = true;
+    poolMeta[poolKey] = {
+      observeOnly,
+      visibility: pool.visibility || "public",
+      qrunPolicy: pool.qrun_policy || null,
+    };
+    const poolFlag = pool.draining ? "排空中" : ((!observeOnly && pool.enabled === false) || pool.paused ? "暂停" : null);
     if (poolFlag) flags[poolKey] = poolFlag;
     for (const node of pool.nodes || []) {
       const nodeKey = node.node_ref || node.host_id || node.display_host_id;
@@ -167,7 +200,7 @@ function clusterViewConfig(cluster) {
     codeSha: worker.code_sha || null,
     lastHeartbeatAt: worker.last_heartbeat_at ?? null,
   }]));
-  return {desired: cluster?.revision || 0, applied, flags, workerStatus, pending: null};
+  return {desired: cluster?.revision || 0, applied, flags, observeOnlyPools, poolMeta, workerStatus, pending: null};
 }
 
 function clusterPoolNames(cluster) {

@@ -28,6 +28,15 @@ export async function authorize(context: Context): Promise<void> {
       throw new HttpError(403, "TEST_WORKER_FORBIDDEN");
     }
   }
+  if (path.startsWith("/api/v1/host/")) {
+    const credential = context.request.headers.get("Authorization")?.match(/^Bearer ([!-~]{16,128})$/)?.[1];
+    if (!credential || !context.env.HOST_REPORTER_KEY_HASH) throw new HttpError(401, "HOST_AUTH_REQUIRED");
+    const hash = await hmac(pepper(context), credential);
+    if (!safeHashEqual(hash, context.env.HOST_REPORTER_KEY_HASH)) {
+      throw new HttpError(401, "HOST_AUTH_REQUIRED");
+    }
+    context.hostAuthorized = true;
+  }
   if (path.startsWith("/api/v1/pr-gate/")) {
     const credential = context.request.headers.get("Authorization")?.match(/^Bearer ([!-~]{16,128})$/)?.[1];
     if (credential && context.env.GATE_COORD_KEY_HASH) {

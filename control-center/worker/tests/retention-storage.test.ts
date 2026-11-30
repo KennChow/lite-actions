@@ -38,6 +38,7 @@ test("archives and verifies cold gzip, purges old days and preserves keyset orde
     ["[2]", expiry - 1, expiry, "idle"],
     ["[3]", expiry - 1, null, null],
   ].map(([devices, last, end, reason]) => db.prepare(`INSERT INTO device_occupancy_intervals
+    (worker_id,pool_name,host_id,devices_json,started_at,last_busy_at,ended_at,close_reason)
     VALUES('blue','pool','192.0.2.1:22',?,?,?,?,?)`).bind(devices, expiry - day, last, end, reason)));
   await archive(context);
   const intervals = await db.prepare("SELECT devices_json FROM device_occupancy_intervals ORDER BY devices_json").all<{devices_json: string}>();

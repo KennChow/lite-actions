@@ -100,7 +100,7 @@ export function displayNodeHost(node) {
 export function deviceRangeLabel(devices) {
   if (!devices?.length) return null;
   const sorted = [...devices].sort((a, b) => a - b);
-  return `${sorted[0]}–${sorted.at(-1)}`;
+  return sorted.length === 1 ? String(sorted[0]) : `${sorted[0]}–${sorted.at(-1)}`;
 }
 
 export function allocationEntries(item, detail = null, nodes = []) {
