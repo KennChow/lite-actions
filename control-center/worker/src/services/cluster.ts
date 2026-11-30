@@ -185,7 +185,7 @@ function resolveQrunOnlyFlag(input: Record<string, unknown>): boolean {
   return raw;
 }
 
-function operate(old: Pools, input: Record<string, unknown>): Pools {
+function operate(old: Pools, input: Record<string, unknown>): {pools: Pools; operationSummary: Record<string, unknown>} {
   const pools = structuredClone(old);
   const op = member(input.op, "operation", ["PAUSE","RESUME","DRAIN","ADD_POOL","ADD_NODE","ADD_DEVICE_GROUP",
     "DELETE_POOL","DELETE_NODE","DELETE_DEVICE_GROUP","SET_OCCUPANCY_POLICY","SET_QRUN_POLICY","SET_QRUN_ONLY"] as const) as ClusterOp;
@@ -197,63 +197,55 @@ function operate(old: Pools, input: Record<string, unknown>): Pools {
     const value = object(input.value, "pool value");
     for (const node of array(value.nodes, "nodes", 64)) validateNode(node, true);
     pools[name] = value as unknown as Pool;
-    return pools;
+    return {pools, operationSummary: {op, pool: name}};
   }
   if (!pool) throw new HttpError(404, "POOL_NOT_FOUND");
   if (op === "ADD_NODE") {
-    pool.nodes.push(validateNode(input.value, true));
-    return pools;
+    const node = validateNode(input.value, true);
+    pool.nodes.push(node);
+    return {pools, operationSummary: {op, pool: name, host_id: node.host_id}};
   }
   if (op === "DELETE_POOL") {
     delete pools[name];
-    return pools;
+    return {pools, operationSummary: {op, pool: name}};
   }
-  if (op === "SET_QRUN_POLICY") {
+  if (op === "SET_QRUN_POLICY" || op === "SET_QRUN_ONLY") {
+    if (op === "SET_QRUN_ONLY" && !pool.observe_only) throw new HttpError(403, "OBSERVE_ONLY_REQUIRED");
     const policyScope = member(input.scope, "scope", ["pool", "node"] as const);
-    const policy = validateQrunPolicy(input.qrun_policy ?? input.value);
+    const isOnly = op === "SET_QRUN_ONLY";
+    const field = isOnly ? "qrun_only" : "qrun_policy";
+    const value = isOnly ? resolveQrunOnlyFlag(input) : validateQrunPolicy(input.qrun_policy ?? input.value);
+    const clearOverrides = isOnly ? input.clear_node_overrides !== false : input.clear_node_overrides === true;
+    let targetHost: string | undefined;
     if (policyScope === "pool") {
-      pool.qrun_policy = policy;
-      if (input.clear_node_overrides === true) {
-        for (const item of pool.nodes) delete item.qrun_policy;
-      }
+      pool[field] = value as never;
+      if (clearOverrides) for (const item of pool.nodes) delete item[field];
     } else {
-      const host = hostId(input.host_id);
-      const node = pool.nodes.find(item => item.host_id === host);
+      targetHost = hostId(input.host_id);
+      const node = pool.nodes.find(item => item.host_id === targetHost);
       if (!node) throw new HttpError(404, "NODE_NOT_FOUND");
-      node.qrun_policy = policy;
+      node[field] = value as never;
     }
-    return pools;
-  }
-  if (op === "SET_QRUN_ONLY") {
-    if (!pool.observe_only) throw new HttpError(403, "OBSERVE_ONLY_REQUIRED");
-    const policyScope = member(input.scope, "scope", ["pool", "node"] as const);
-    const enabled = resolveQrunOnlyFlag(input);
-    if (policyScope === "pool") {
-      pool.qrun_only = enabled;
-      if (input.clear_node_overrides !== false) {
-        for (const item of pool.nodes) delete item.qrun_only;
-      }
-    } else {
-      const host = hostId(input.host_id);
-      const node = pool.nodes.find(item => item.host_id === host);
-      if (!node) throw new HttpError(404, "NODE_NOT_FOUND");
-      node.qrun_only = enabled;
-    }
-    return pools;
+    return {
+      pools,
+      operationSummary: {op, pool: name, scope: policyScope, ...(targetHost ? {host_id: targetHost} : {}), [field]: value},
+    };
   }
 
   const scope = op === "PAUSE" || op === "RESUME" || op === "DRAIN"
     ? member(input.scope, "scope", ["pool","node","device_group"] as const)
     : op === "DELETE_NODE" || op === "SET_OCCUPANCY_POLICY" ? "node" : "device_group";
   let target: Pool | PoolNode | PoolGroup = pool;
+  let targetHost: string | undefined;
   if (scope !== "pool") {
     const host = hostId(input.host_id);
+    targetHost = host;
     const node = pool.nodes.find(item => item.host_id === host);
     if (!node) throw new HttpError(404, "NODE_NOT_FOUND");
     target = node;
     if (op === "ADD_DEVICE_GROUP") {
       (node.allocation_groups ??= []).push(validateGroup(input.value, node.device_ids ?? []));
-      return pools;
+      return {pools, operationSummary: {op, pool: name, scope, host_id: host}};
     }
     if (op === "SET_OCCUPANCY_POLICY") {
       const policy = member(
@@ -262,12 +254,12 @@ function operate(old: Pools, input: Record<string, unknown>): Pools {
         ["wait", "preempt"] as const,
       );
       node.occupancy_policy = policy;
-      return pools;
+      return {pools, operationSummary: {op, pool: name, scope, host_id: host, occupancy_policy: policy}};
     }
     if (op === "DELETE_NODE") {
       pool.nodes = pool.nodes.filter(item => item !== node);
       pool.verified_multinode_allocations = pool.verified_multinode_allocations?.filter(bundle => !bundle.some(part => part.host_id === host));
-      return pools;
+      return {pools, operationSummary: {op, pool: name, scope, host_id: host}};
     }
     if (scope === "device_group") {
       const wanted = JSON.stringify(devices(input.devices));
@@ -278,7 +270,7 @@ function operate(old: Pools, input: Record<string, unknown>): Pools {
         node.allocation_groups = node.allocation_groups!.filter(item => item !== group);
         pool.verified_multinode_allocations = pool.verified_multinode_allocations?.filter(bundle =>
           !bundle.some(part => part.host_id === host && JSON.stringify([...part.devices].sort((a,b) => a-b)) === wanted));
-        return pools;
+        return {pools, operationSummary: {op, pool: name, scope, host_id: host}};
       }
     }
   }
@@ -298,7 +290,7 @@ function operate(old: Pools, input: Record<string, unknown>): Pools {
       delete target.paused;
     }
   }
-  return pools;
+  return {pools, operationSummary: {op, pool: name, scope, ...(targetHost ? {host_id: targetHost} : {})}};
 }
 
 function assertMigration(effective: Pools, next: Pools) {
@@ -321,6 +313,7 @@ async function plan(context: Context, input: Record<string, unknown>, rollback =
   const old = JSON.parse(base.config_json) as Pools;
   let rollbackFrom: number | null = null;
   let next: Pools;
+  let operationSummary: Record<string, unknown> | null = null;
   const operation = rollback ? null : object(input.operation, "operation");
   const operationName = operation ? String(operation.op) : null;
   const target = operation && ["DRAIN", "RESUME", "DELETE_POOL", "DELETE_NODE", "DELETE_DEVICE_GROUP"].includes(operationName ?? "")
@@ -331,7 +324,7 @@ async function plan(context: Context, input: Record<string, unknown>, rollback =
     if (!restored) throw new HttpError(404, "CONFIG_NOT_FOUND");
     next = JSON.parse(restored);
   } else {
-    next = operate(old, operation!);
+    ({pools: next, operationSummary} = operate(old, operation!));
   }
   validatePools(next);
   assertMigration(old, next);
@@ -472,18 +465,6 @@ async function plan(context: Context, input: Record<string, unknown>, rollback =
     const owned = (pools: Pools) => Object.entries(pools).filter(([, pool]) => pool.owner === zone && !pool.observe_only);
     return JSON.stringify(owned(old)) !== JSON.stringify(owned(next));
   });
-  const operationSummary = !rollback && operation
-    ? {
-        op: operationName!,
-        pool: String(operation.pool ?? ""),
-        ...(operation.scope ? {scope: String(operation.scope)} : {}),
-        ...(operation.host_id ? {host_id: String(operation.host_id)} : {}),
-        ...(operationName === "SET_QRUN_ONLY" ? {qrun_only: resolveQrunOnlyFlag(operation)} : {}),
-        ...(operationName === "SET_QRUN_POLICY"
-          ? {qrun_policy: validateQrunPolicy(operation.qrun_policy ?? operation.value)}
-          : {}),
-      }
-    : null;
   return {
     preview: {...edit, blocking_reasons, preview_hash}, config_json, sha, zones, drain, rollbackFrom,
     operationSummary,

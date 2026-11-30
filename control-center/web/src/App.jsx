@@ -4,7 +4,7 @@ import liteActionsIcon from "./assets/lite-actions-icon.png";
 import { ClusterView, formatClusterOperationDetail, PoolsView, UsersView } from "./Views.jsx";
 import { ModelsView } from "./ModelsView.jsx";
 import {
-  AddNodeDialog, buildClusterOperation, CancelDialog, CancellationReceipt, CaseDialog, ConfigDialog, DeleteUserDialog, ExpediteDialog,
+  AddNodeDialog, buildClusterOperation, buildScopedOperation, CancelDialog, CancellationReceipt, CaseDialog, ConfigDialog, DeleteUserDialog, ExpediteDialog,
   HistoryDialog, LoginForm, NewUserDialog, PriorityReceipt, QrunPolicyDialog, ResourceDetail, ResetUserKeyDialog, UserKeyDialog,
 } from "./Dialogs.jsx";
 import { dateTimeSecondFormatter, initialCases, initialNodes, initialQueueOrder, poolId, repositories, runs, timelineRuns, workflowKey } from "./formal-data.js";
@@ -459,7 +459,7 @@ export function App() {
     } catch { later(() => pollCancellation(run, cancelId), 5000); }
   };
 
-  const publishConfig = async (target, action, addedNode, precomputedHash = null, extraOp = null) => {
+  const publishConfig = async (target, action, { addedNode = null, previewHash: precomputedHash = null, operation: extraOp = null } = {}) => {
     if (!canManage || dataMode !== "live" || config.pending) return;
     const operation = extraOp
       ? extraOp
@@ -555,15 +555,7 @@ export function App() {
   const toggleQrunOnly = (target, nextEnabled) => publishConfig(
     target,
     nextEnabled ? "开始 qrun only" : "暂停 qrun only",
-    null,
-    null,
-    {
-      op: "SET_QRUN_ONLY",
-      scope: target.node ? "node" : "pool",
-      pool: target.pool,
-      ...(target.node ? { host_id: target.node } : {}),
-      qrun_only: nextEnabled,
-    },
+    { operation: buildScopedOperation("SET_QRUN_ONLY", target, { qrun_only: nextEnabled }) },
   );
 
   const viewProps = {
@@ -606,17 +598,13 @@ export function App() {
     {modal?.type === "priority-receipt" && run && priorities[workflowKey(run)] && <PriorityReceipt run={run}
       receipt={priorities[workflowKey(run)]} close={close} />}
     {modal?.type === "config" && canManage && <ConfigDialog {...dialogProps} target={modal.target} action={modal.action}
-      confirm={(previewHash) => publishConfig(modal.target, modal.action, null, previewHash)} />}
+      confirm={(previewHash) => publishConfig(modal.target, modal.action, { previewHash })} />}
     {modal?.type === "add-node" && canManage && <AddNodeDialog worker={modal.worker} nodes={clusterNodes} close={close}
-      save={(node) => publishConfig({ id: poolId(node.worker, node.pool), worker: node.worker, label: node.id }, "新增", node)} />}
+      save={(node) => publishConfig({ id: poolId(node.worker, node.pool), worker: node.worker, label: node.id }, "新增", { addedNode: node })} />}
     {modal?.type === "qrun-policy" && canManage && <QrunPolicyDialog target={modal.target}
       currentPolicy={modal.policy} close={close}
-      save={(target, policy) => publishConfig(target, "配置超时", null, null, {
-        op: "SET_QRUN_POLICY",
-        scope: target.node ? "node" : "pool",
-        pool: target.pool,
-        ...(target.node ? { host_id: target.node } : {}),
-        qrun_policy: policy,
+      save={(target, policy) => publishConfig(target, "配置超时", {
+        operation: buildScopedOperation("SET_QRUN_POLICY", target, { qrun_policy: policy }),
       })} />}
     {modal?.type === "new-user" && isSuper && <NewUserDialog accounts={accounts} create={createUser} close={close} />}
     {modal?.type === "user-key" && isSuper && user && user.key && <UserKeyDialog account={user} close={close} />}

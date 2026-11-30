@@ -66,7 +66,6 @@ function nodeFromIdentity(identity, worker, pool, deviceGroups = [], extra = {})
     qrunPolicy: extra.qrunPolicy || null,
     qrunRuntime: extra.qrunRuntime || null,
     qrunOnly: extra.qrunOnly ?? true,
-    qrunOnlyOverride: extra.qrunOnlyOverride ?? null,
     ip: match?.[1] || display, port: Number(match?.[2] || 22),
     cards: totalCards,
     groups,
@@ -159,7 +158,6 @@ export function resourceInventories(timeline, cluster) {
         qrunPolicy: node.qrun_policy ?? pool.qrun_policy ?? null,
         qrunRuntime: node.qrun_runtime ?? null,
         qrunOnly: node.qrun_only ?? pool.qrun_only ?? true,
-        qrunOnlyOverride: node.qrun_only ?? null,
       }));
     }
   }

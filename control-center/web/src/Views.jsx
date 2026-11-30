@@ -653,17 +653,11 @@ export function ResourceStatus({ health, configStatus, node, group, quarantined 
 const QRUN_ONLY_TOOLTIP = "此场景下面会每10秒自动kill非Qrun拉起的进程，可以点击暂停和开始";
 
 export function formatClusterOperationDetail(op) {
-  if (!op || typeof op !== "object") return "";
-  if (op.op === "SET_QRUN_ONLY") {
-    return `qrun only ${op.qrun_only ? "开始" : "暂停"}（${op.pool}${op.host_id ? ` / ${op.host_id}` : " · 整池"}）`;
-  }
-  if (op.op === "SET_QRUN_POLICY") {
-    return `qrun 超时策略（${op.pool}${op.host_id ? ` / ${op.host_id}` : " · 整池"}）`;
-  }
-  if (op.op && op.pool) {
-    return `${op.op}（${op.pool}${op.host_id ? ` / ${op.host_id}` : ""}）`;
-  }
-  return "";
+  if (!op?.op || !op.pool) return "";
+  const target = `${op.pool}${op.host_id ? ` / ${op.host_id}` : " · 整池"}`;
+  if (op.op === "SET_QRUN_ONLY") return `qrun only ${op.qrun_only ? "开始" : "暂停"}（${target}）`;
+  if (op.op === "SET_QRUN_POLICY") return `qrun 超时策略（${target}）`;
+  return `${op.op}（${op.pool}${op.host_id ? ` / ${op.host_id}` : ""}）`;
 }
 
 export function formatQrunOnlySummary(enabled, runtime) {
@@ -673,8 +667,28 @@ export function formatQrunOnlySummary(enabled, runtime) {
   return syncing ? `${base} · 同步中…` : base;
 }
 
-function QrunOnlySwitch({ checked, mixed = false, disabled = false, onToggle }) {
+function resolveQrunOnlyState(poolMeta, node, nodes) {
+  if (node) {
+    const checked = node.qrunOnly !== false;
+    return {
+      checked,
+      mixed: false,
+      stateLabel: checked ? "运行中" : "已暂停",
+      summary: formatQrunOnlySummary(checked, node.qrunRuntime),
+    };
+  }
+  const members = nodes || [];
+  const enabledCount = members.filter((member) => member.qrunOnly !== false).length;
+  const mixed = members.length > 0 && enabledCount > 0 && enabledCount < members.length;
+  const checked = members.length > 0 ? enabledCount > 0 : poolMeta.qrunOnly !== false;
   const stateLabel = mixed ? "部分开启" : checked ? "运行中" : "已暂停";
+  const syncing = members.some((member) =>
+    member.qrunRuntime?.qrun_only != null && member.qrunRuntime.qrun_only !== (member.qrunOnly !== false));
+  const detailLabel = mixed ? `部分开启 (${enabledCount}/${members.length})` : stateLabel;
+  return { checked, mixed, stateLabel, summary: syncing ? `${detailLabel} · 同步中…` : detailLabel };
+}
+
+function QrunOnlySwitch({ checked, mixed = false, stateLabel, disabled = false, onToggle }) {
   return <button
     type="button"
     role="switch"
@@ -745,17 +759,8 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
   const qrunSummary = observeOnly && showNodeQrun
     ? (node ? formatQrunPolicySummary(currentPolicy, node.qrunRuntime) : poolQrunDisplay(poolPolicy, nodes || []))
     : null;
-  const members = nodes || [];
-  const enabledCount = members.filter((member) => member.qrunOnly !== false).length;
-  const poolMixed = !node && members.length > 0 && enabledCount > 0 && enabledCount < members.length;
-  const currentQrunOnly = node
-    ? node.qrunOnly !== false
-    : (members.length > 0 ? enabledCount > 0 : poolMeta.qrunOnly !== false);
-  const poolQrunOnlySyncing = !node && members.some((member) => member.qrunRuntime?.qrun_only != null && member.qrunRuntime.qrun_only !== (member.qrunOnly !== false));
-  const qrunOnlySummary = observeOnly && showNodeQrun
-    ? (node
-      ? formatQrunOnlySummary(currentQrunOnly, node.qrunRuntime)
-      : `${poolMixed ? `部分开启 (${enabledCount}/${members.length})` : currentQrunOnly ? "运行中" : "已暂停"}${poolQrunOnlySyncing ? " · 同步中…" : ""}`)
+  const qrunOnlyState = observeOnly && (showNodeQrun || canManage)
+    ? resolveQrunOnlyState(poolMeta, node, nodes)
     : null;
   const policyTarget = node ? targetFor(node) : target;
   return <tr>
@@ -767,16 +772,17 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
     <td>
       <ResourceStatus health={health} configStatus={status} quarantined={quarantined} node={node} group={group} observeOnly={observeOnly} />
       {qrunSummary && <small className="subtle">qrun 超时: {qrunSummary}</small>}
-      {qrunOnlySummary && <small className="subtle" title={QRUN_ONLY_TOOLTIP}>qrun only: {qrunOnlySummary}</small>}
+      {showNodeQrun && qrunOnlyState && <small className="subtle" title={QRUN_ONLY_TOOLTIP}>qrun only: {qrunOnlyState.summary}</small>}
     </td>
     <td className="subtle mono" title={group ? "该设备组上一次查到全部配置卡的时间" : "成员中最近一次查到配置卡的时间"}>{lastSeenDateTime(health.lastSeen)}</td>
     {canManage && <td>{observeOnly
       ? <div className="cluster-actions">
           <QrunOnlySwitch
-            checked={currentQrunOnly}
-            mixed={poolMixed}
+            checked={qrunOnlyState.checked}
+            mixed={qrunOnlyState.mixed}
+            stateLabel={qrunOnlyState.stateLabel}
             disabled={Boolean(config.pending)}
-            onToggle={() => toggleQrunOnly?.(policyTarget, !currentQrunOnly)}
+            onToggle={() => toggleQrunOnly?.(policyTarget, !qrunOnlyState.checked)}
           />
           <button className="button small" disabled={Boolean(config.pending)} onClick={() => open({ type: "qrun-policy", target: policyTarget, policy: currentPolicy })}>配置超时</button>
         </div>

@@ -326,6 +326,16 @@ const blockingReasonLabel = (code) => ({
   NODE_QUARANTINED: "存在未解除隔离的设备组，请先上主机运行 reconcile.py 处理",
 }[code] || code);
 
+export function buildScopedOperation(op, target, extra = {}) {
+  return {
+    op,
+    scope: target.node ? "node" : "pool",
+    pool: target.pool,
+    ...(target.node ? { host_id: target.node } : {}),
+    ...extra,
+  };
+}
+
 export function buildClusterOperation(target, action) {
   const devices = target.group?.match(/\d+/g)?.map(Number);
   const scope = target.group ? "device_group" : target.node ? "node" : "pool";
