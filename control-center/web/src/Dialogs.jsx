@@ -428,15 +428,15 @@ export function ResourceDetail({ id, target, blockStart, cases, nodes, config, c
     <section className="inline-occupancy" aria-labelledby={`${id}-occupancy`}>
       <h3 id={`${id}-occupancy`}>外部占用（北京时间）</h3>
       <div className="table-scroll"><table className="data-table">
-        <thead><tr>{!target.group && <th scope="col">设备组</th>}<th scope="col">占用用户 / 容器</th><th scope="col">开始时间</th>
-          <th scope="col">结束时间</th><th scope="col">最后确认占用</th></tr></thead>
+        <thead><tr>{!target.group && <th scope="col">设备组</th>}<th scope="col">开始时间</th>
+          <th scope="col">结束时间</th><th scope="col">最后确认占用</th><th scope="col">占用用户 / 容器</th></tr></thead>
         <tbody>
           {intervals.map(({ member, group, block }) => <tr key={`${member.id}/${group}/${block.started_at}`}>
             {!target.group && <th scope="row">{displayNodeHost(member)} · {group}</th>}
-            <td className="mono">{formatOccupantsTooltip(block.occupants) || "—"}</td>
             <td className="mono">{formatUnixTime(block.started_at)}</td>
-            <td className="mono">{block.ended_at ? formatUnixTime(block.ended_at) : "占用中"}</td>
+            <td className="mono">{block.ended_at ? formatUnixTime(block.ended_at) : "—"}</td>
             <td className="mono">{formatUnixTime(block.last_busy_at)}</td>
+            <td className="mono">{formatOccupantsTooltip(block.occupants) || "—"}</td>
           </tr>)}
           {!intervals.length && <tr><td className="empty" colSpan={target.group ? 4 : 5}>暂无外部占用记录</td></tr>}
         </tbody>

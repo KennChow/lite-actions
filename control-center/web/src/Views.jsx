@@ -700,9 +700,11 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
   const poolKey = poolId(target.worker, target.pool);
   const poolPolicy = config.poolMeta?.[poolKey]?.qrunPolicy || null;
   const currentPolicy = node ? (node.qrunPolicy || poolPolicy) : poolPolicy;
-  const qrunSummary = observeOnly && !group
+  const showNodeQrun = !node || !group || node.groups[0] === group;
+  const qrunSummary = observeOnly && showNodeQrun
     ? (node ? formatQrunPolicySummary(currentPolicy, node.qrunRuntime) : poolQrunDisplay(poolPolicy, nodes || []))
     : null;
+  const policyTarget = node ? targetFor(node) : target;
   return <tr>
     <td><button className={`resource-link ${group ? "group-link" : node ? "node-link" : ""}`} onClick={() => showResource(target)}>
       {group ? <><span className="mono">{displayNodeHost(node)}</span> 设备组 {group}</> : node ? <span className="mono">{displayNodeHost(node)}</span> : `Pool ${target.pool}`} <CaretRight size={13} />
@@ -710,16 +712,14 @@ function ClusterRow({ target, status, nodes, config, canManage, open, showResour
     <td>{node ? <span className="mono">{displayNodeHost(node)}</span> : <span className="subtle">—</span>}</td>
     <td>{group ? `${groupCardCount(node, group)} 卡` : node ? `${node.cards} 卡 · ${node.groups.length} 组` : `${nodes.length} 节点 · ${nodes.reduce((sum, member) => sum + member.cards, 0)} 卡`}</td>
     <td>
-      <ResourceStatus health={health} configStatus={status} quarantined={quarantined} node={node} group={group} observeOnly={observeOnly && !group} />
+      <ResourceStatus health={health} configStatus={status} quarantined={quarantined} node={node} group={group} observeOnly={observeOnly} />
       {qrunSummary && <small className="subtle">qrun 超时: {qrunSummary}</small>}
     </td>
     <td className="subtle mono" title={group ? "该设备组上一次查到全部配置卡的时间" : "成员中最近一次查到配置卡的时间"}>{lastSeenDateTime(health.lastSeen)}</td>
     {canManage && <td>{observeOnly
-      ? (!group
-          ? <div className="cluster-actions">
-              <button className="button small" disabled={Boolean(config.pending)} onClick={() => open({ type: "qrun-policy", target, policy: currentPolicy })}>配置超时</button>
-            </div>
-          : <span className="subtle">仅观测</span>)
+      ? <div className="cluster-actions">
+          <button className="button small" disabled={Boolean(config.pending)} onClick={() => open({ type: "qrun-policy", target: policyTarget, policy: currentPolicy })}>配置超时</button>
+        </div>
       : <ClusterControls target={target} state={status} config={config} open={open} />}</td>}
   </tr>;
 }
@@ -816,16 +816,10 @@ function ClusterPool({ target, members, config, canManage, open, showResource })
   const properties = { config, canManage, open, showResource, observeOnly };
   return <>
     <ClusterRow {...properties} target={target} nodes={members} status={config.flags[target.id]} />
-    {members.flatMap((node) => observeOnly
-      ? [
-          <ClusterRow key={node.id} {...properties} node={node} target={targetFor(node)} status={flagFor(config, node)} />,
-          ...node.groups.map((group) => <ClusterRow key={`${node.id}/${group}`} {...properties} node={node} group={group}
-            target={targetFor(node, group)} status={flagFor(config, node, group)} />),
-        ]
-      : (node.groups.length
-          ? node.groups.map((group) => <ClusterRow key={`${node.id}/${group}`} {...properties} node={node} group={group}
-              target={targetFor(node, group)} status={flagFor(config, node, group)} />)
-          : [<ClusterRow key={node.id} {...properties} node={node} target={targetFor(node)} status={flagFor(config, node)} />]))}
+    {members.flatMap((node) => (node.groups.length
+      ? node.groups.map((group) => <ClusterRow key={`${node.id}/${group}`} {...properties} node={node} group={group}
+          target={targetFor(node, group)} status={flagFor(config, node, group)} />)
+      : [<ClusterRow key={node.id} {...properties} node={node} target={targetFor(node)} status={flagFor(config, node)} />]))}
   </>;
 }
 

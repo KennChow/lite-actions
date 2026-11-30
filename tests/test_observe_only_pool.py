@@ -9,8 +9,8 @@ from ci_core import config, idle_probe, pools_sync, scheduler
 
 def _observe_only_pools():
     return {
-        "a5-private-yellow": {
-            "owner": "yellow",
+        "a5-private-blue": {
+            "owner": "blue",
             "type": "ascend-a5",
             "enabled": False,
             "observe_only": True,
@@ -42,12 +42,12 @@ def _observe_only_pools():
 
 class TestObserveOnlyPool(unittest.TestCase):
     def test_observe_only_pool_is_skipped_by_scheduler_sync_and_probe(self):
-        workers = {"yellow": {"enabled": True}}
+        workers = {"blue": {"enabled": True}}
         pools = _observe_only_pools()
         config.validate_pools(pools, workers)
 
         case = {
-            "pool": "a5-private-yellow",
+            "pool": "a5-private-blue",
             "resources": {"nodes": 1, "devices_per_node": 8},
         }
         self.assertEqual(scheduler.candidates(case, pools), [])
@@ -60,7 +60,7 @@ class TestObserveOnlyPool(unittest.TestCase):
             raise AssertionError("observe_only node must not be probed over SSH")
 
         results, _ts, health = idle_probe.observe_health(
-            "yellow", pools, {}, execute=fail_if_executed
+            "blue", pools, {}, execute=fail_if_executed
         )
         self.assertEqual(called, [])
         self.assertEqual(results, {})
@@ -75,7 +75,7 @@ class TestObserveOnlyPool(unittest.TestCase):
             "config_json": raw,
         }
         verified = pools_sync.verify(
-            "yellow", workers, {}, envelope, {"revision": 2, "sha256": sha}
+            "blue", workers, {}, envelope, {"revision": 2, "sha256": sha}
         )
         self.assertNotIn("unavailable_nodes", verified)
 

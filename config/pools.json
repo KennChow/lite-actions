@@ -261,9 +261,9 @@
       ]
     ]
   },
-  "a5-private-yellow": {
+  "a5-private-blue": {
     "type": "ascend-a5",
-    "owner": "yellow",
+    "owner": "blue",
     "enabled": false,
     "observe_only": true,
     "visibility": "authenticated",
