@@ -275,7 +275,7 @@
       "night_start_hour": 22,
       "night_end_hour": 8
     },
-    "notes": "faster-rsi A5 private nodes (a5-290..294, a5-299). Observe-only occupancy via host npu-collector; not scheduled by Lite Actions.",
+    "notes": "faster-rsi A5 private nodes (a5-290..292, a5-294, a5-299; a5-293 carved out to a5_shared_blue). Observe-only occupancy via host npu-collector; not scheduled by Lite Actions.",
     "nodes": [
       {
         "host_id": "123.60.114.238:10290",
@@ -324,21 +324,6 @@
         "machine_fingerprint": "9b1a6e97b68a70feb5d96651627ac71a80b1604987644a2fc87d60be8685587b"
       },
       {
-        "host_id": "123.60.114.238:10293",
-        "ssh": "a5-293",
-        "host_ssh": "a5-293",
-        "node_ip": "176.176.3.99",
-        "network_interface": "enp34s0f1",
-        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
-        "allocation_groups": [
-          {
-            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
-            "verified": false
-          }
-        ],
-        "machine_fingerprint": "16b730d6f1b8cc7504c49a6349b08ee6a586cc01657601a608bc37949b72ec0d"
-      },
-      {
         "host_id": "123.60.114.238:10294",
         "ssh": "a5-294",
         "host_ssh": "a5-294",
@@ -367,6 +352,48 @@
           }
         ],
         "machine_fingerprint": "529e51f8d246afd95d01f4758e0457d4fd50a10d43ff178d42bc73024beb1bcc"
+      }
+    ]
+  },
+  "a5_shared_blue": {
+    "type": "ascend-a5",
+    "owner": "blue",
+    "enabled": true,
+    "process_indexing": "card",
+    "force_reclaim": false,
+    "max_jobs_per_host": 1,
+    "default_docker": "recipe_a5_ci",
+    "notes": "Dedicated Blue A5 whole-host 8P pool carved out from faster-rsi (a5-293); wait policy preserves occasional human debugging.",
+    "nodes": [
+      {
+        "host_id": "123.60.114.238:10293",
+        "ssh": "a5-293",
+        "host_ssh": "a5-293",
+        "broadcast_ssh": [
+          "a5-293"
+        ],
+        "node_ip": "176.176.3.99",
+        "network_interface": "enp34s0f1",
+        "device_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+        "allocation_groups": [
+          {
+            "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+            "verified": true
+          }
+        ],
+        "capabilities": [
+          "npu_smoke"
+        ],
+        "occupancy_policy": "wait",
+        "priority": 0,
+        "machine_fingerprint": "16b730d6f1b8cc7504c49a6349b08ee6a586cc01657601a608bc37949b72ec0d",
+        "environments": {
+          "recipe_a5_ci": {
+            "container_id": "<PREFLIGHT_CONTAINER_ID_64HEX>",
+            "image_id": "sha256:<PREFLIGHT_IMAGE_ID_64HEX>",
+            "image_ref": "<PR110_IMAGE_REF>"
+          }
+        }
       }
     ]
   }
